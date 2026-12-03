@@ -16,6 +16,7 @@ token is present and NeMo when it is not, because both are optional
 dependencies and a missing one must degrade rather than fail.
 """
 
+import inspect
 import os
 import subprocess
 from typing import Any, List, Optional, Tuple
@@ -106,6 +107,87 @@ def diarize(
     )
 
 
+def _load_plain_pyannote(auth_token: str, device: str):
+    """Load a plain pyannote Pipeline, tolerating API drift across 2.x/3.x/4.x.
+
+    pyannote renamed the auth kwarg (`use_auth_token` -> `token`) in 3.x and
+    in 4.x rejects the `repo@revision` shorthand with "Revisions must be
+    passed with `revision` keyword argument". Probing the signature and
+    passing only accepted kwargs keeps the fallback working on every pinned
+    or unpinned install instead of relocating the crash.
+    """
+    from pyannote.audio import Pipeline as _Pipeline
+
+    params = inspect.signature(_Pipeline.from_pretrained).parameters
+    kwargs: dict = {}
+    if "use_auth_token" in params:
+        kwargs["use_auth_token"] = auth_token
+    elif "token" in params:
+        kwargs["token"] = auth_token
+
+    model = "pyannote/speaker-diarization@2.1"
+    if "revision" in params:
+        # 4.x: the `@2.1` suffix is a revision, not a model name; requesting
+        # it as part of the checkpoint string is rejected outright.
+        model, revision = model.split("@", 1)
+        kwargs["revision"] = revision
+
+    pipeline = _Pipeline.from_pretrained(model, **kwargs)
+    if pipeline is None:
+        raise RuntimeError(
+            f"{model} is gated or unavailable; accept the licence at "
+            "https://huggingface.co/pyannote/speaker-diarization and confirm "
+            "the token can read gated repos."
+        )
+    return pipeline.to(_torch_device(device))
+
+
+def _iter_turns(diarization: Any):
+    """Yield (start, end, speaker) from any pipeline output shape.
+
+    Three shapes exist in the wild and the caller cannot know which one it
+    holds:
+    - pyannote 2.x/3.x `Annotation`, with `itertracks(yield_label=True)`;
+    - pyannote 4.x `PipelineOutput`, exposing `speaker_diarization`;
+    - whisperx's `DiarizationPipeline.__call__`, which returns a pandas
+      DataFrame with `segment`/`speaker` columns.
+
+    Anything unrecognised is scanned for an `itertracks` attribute so a
+    future pyannote keeps working, and voice raises rather than returning
+    an empty list — a wrong shape must not look like "no speakers".
+    """
+    if diarization is None:
+        return
+
+    if hasattr(diarization, "itertracks"):
+        for segment, _label, speaker in diarization.itertracks(yield_label=True):
+            start = float(getattr(segment, "start", 0.0))
+            end = float(getattr(segment, "end", start))
+            yield start, end, str(speaker)
+        return
+
+    for attribute in ("speaker_diarization", "diarization"):
+        inner = getattr(diarization, attribute, None)
+        if inner is not None and hasattr(inner, "itertracks"):
+            yield from _iter_turns(inner)
+            return
+
+    rows = getattr(diarization, "iterrows", None)
+    if rows is not None and hasattr(diarization, "get"):
+        try:
+            for _index, row in rows():
+                segment = row["segment"]
+                yield float(segment.start), float(segment.end), str(row["speaker"])
+            return
+        except Exception:
+            pass
+
+    raise TypeError(
+        "diarization output has no recognised speaker-track shape: "
+        f"{type(diarization).__name__}"
+    )
+
+
 def _speaker_id(index: int) -> str:
     """Label for the Nth speaker, matching the [SPK_1] cue prefix."""
     return f"SPK_{index + 1}"
@@ -137,12 +219,7 @@ def diarize_pyannote(
                 device=_torch_device(device),
             )
         except Exception:
-            from pyannote.audio import Pipeline as _Pipeline
-
-            pipeline = _Pipeline.from_pretrained(
-                "pyannote/speaker-diarization@2.1",
-                use_auth_token=auth_token,
-            ).to(_torch_device(device))
+            pipeline = _load_plain_pyannote(auth_token, device)
 
         import numpy as _np
         import torch as _torch
@@ -164,11 +241,7 @@ def diarize_pyannote(
         write(f"pyannote diarization failed ({e}), continuing without speakers")
         return []
 
-    turns: List[Turn] = []
-    for segment, _label, speaker in diarization.itertracks(yield_label=True):
-        start = float(getattr(segment, "start", 0.0))
-        end = float(getattr(segment, "end", start))
-        turns.append((start, end, str(speaker)))
+    turns: List[Turn] = list(_iter_turns(diarization))
     return _normalise_turns(turns)
 
 

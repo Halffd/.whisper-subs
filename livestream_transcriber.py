@@ -37,6 +37,8 @@ class LiveStreamTranscriber:
         mpv_socket: str = "/tmp/mpvsocket",
         vad_filter: bool = True,
         show_segments: bool = False,
+        cookies_from_browser: str = None,
+        cookies_file: str = None,
     ):
         self.model_name = model_name
         self.device = device
@@ -54,6 +56,12 @@ class LiveStreamTranscriber:
         self.mpv_auto = mpv_auto
         self.mpv_socket = mpv_socket
         self.show_segments = show_segments
+        # Cookie options for the downloader. YouTube now rejects
+        # unauthenticated live pulls ("Sign in to confirm you're not a bot"),
+        # and this class builds its own bare yt-dlp command, so the CLI's
+        # --browser / --cookies-file never reached it before.
+        self.cookies_from_browser = cookies_from_browser
+        self.cookies_file = cookies_file
         self.download_process = None
         self.transcription_process = None
         self.is_running = False
@@ -74,6 +82,10 @@ class LiveStreamTranscriber:
         download_opts = [
             "yt-dlp",
         ]
+        if self.cookies_from_browser:
+            download_opts += ["--cookies-from-browser", str(self.cookies_from_browser)]
+        if self.cookies_file:
+            download_opts += ["--cookies", str(self.cookies_file)]
         if live_from_start:
             download_opts.append("--live-from-start")
         download_opts += [

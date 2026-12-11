@@ -1260,11 +1260,36 @@ def finalize_unfinished(srt_file: str) -> bool:
         srt_file + ".unfinished",
     ]
     for unfinished in candidates:
-        if os.path.exists(unfinished) and os.path.getsize(unfinished) > 0:
-            if os.path.islink(srt_file) or os.path.exists(srt_file):
-                os.remove(srt_file)
-            strip_leading_metadata(unfinished, write=print)
-            os.rename(unfinished, srt_file)
+        if not os.path.exists(unfinished) or os.path.getsize(unfinished) == 0:
+            continue
+        # A file holding only the "TRANSCRIPTION METADATA" pseudo-cue means
+        # the worker opened it and never wrote a real cue -- the download
+        # failed, or every segment was filtered. Promoting it would hand the
+        # user a subtitle with one 0-duration cue and no text, which is worse
+        # than reporting nothing to save.
+        if not _has_real_cues(unfinished):
+            continue
+        if os.path.islink(srt_file) or os.path.exists(srt_file):
+            os.remove(srt_file)
+        strip_leading_metadata(unfinished, write=print)
+        os.rename(unfinished, srt_file)
+        return True
+    return False
+
+
+def _has_real_cues(srt_path: str) -> bool:
+    """True when the file holds at least one cue carrying text."""
+    try:
+        with open(srt_path, "r", encoding="utf-8", errors="replace") as handle:
+            content = handle.read()
+    except OSError:
+        return False
+    for block in content.strip().split("\n\n"):
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if len(lines) < 3:
+            continue
+        text = "\n".join(lines[2:])
+        if text.strip() and not text.strip().startswith("TRANSCRIPTION METADATA"):
             return True
     return False
 

@@ -3356,6 +3356,8 @@ def main():
             mpv_auto=getattr(args, "mpv", False),
             mpv_socket=args.mpv_socket,
             show_segments=getattr(args, "show", False),
+            cookies_from_browser=getattr(args, "browser", None),
+            cookies_file=getattr(args, "cookies_file", None),
         )
 
         try:

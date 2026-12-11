@@ -62,6 +62,9 @@ class LiveStreamTranscriber:
         # --browser / --cookies-file never reached it before.
         self.cookies_from_browser = cookies_from_browser
         self.cookies_file = cookies_file
+        # Set when start_transcription resolves the channel, so the
+        # finalize step writes to the same directory the run announced.
+        self._channel_dir_resolved = None
         self.download_process = None
         self.transcription_process = None
         self.is_running = False
@@ -218,11 +221,18 @@ class LiveStreamTranscriber:
         self.temp_dir = tempfile.mkdtemp(prefix="whisper_live_")
 
         try:
-            # Create output files
+            # Output layout matches the non-live path: OUTPUT_DIR/<channel>/
+            # <file>.srt, so a live stream lands beside the VODs of the same
+            # channel instead of dumping a file named after the URL.
             timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
-            clean_title = self._clean_filename(
-                url.split("/")[-1]
-            )  # Simple title from URL
+            channel_name, video_title = self._resolve_channel_and_title(url)
+            clean_title = self._clean_filename(video_title)
+            self.log(f"Channel: {channel_name} | Title: {video_title}")
+            channel_dir = os.path.join(
+                self.output_dir, self._clean_filename(channel_name)
+            )
+            os.makedirs(channel_dir, exist_ok=True)
+            self._channel_dir_resolved = channel_dir
             audio_file = os.path.join(
                 self.temp_dir, f"live_{timestamp}_{clean_title}.m4a"
             )
@@ -311,12 +321,14 @@ class LiveStreamTranscriber:
 
         import transcribe  # lazy: avoid circular import at module load
 
-        os.makedirs(self.output_dir, exist_ok=True)
+        # Same layout as the non-live path: OUTPUT_DIR/<channel>/<name>.
+        target_dir = self._channel_dir_resolved or self.output_dir
+        os.makedirs(target_dir, exist_ok=True)
 
         if not os.path.exists(srt_file) or os.path.islink(srt_file):
             transcribe.finalize_unfinished(srt_file)
 
-        final_srt = os.path.join(self.output_dir, os.path.basename(srt_file))
+        final_srt = os.path.join(target_dir, os.path.basename(srt_file))
 
         if os.path.exists(srt_file) and not os.path.islink(srt_file):
             shutil.move(srt_file, final_srt)
@@ -325,7 +337,7 @@ class LiveStreamTranscriber:
             self.log(f"No subtitles to save (missing {srt_file})")
 
         if audio_file and os.path.exists(audio_file):
-            final_audio = os.path.join(self.output_dir, os.path.basename(audio_file))
+            final_audio = os.path.join(target_dir, os.path.basename(audio_file))
             shutil.move(audio_file, final_audio)
             self.log(f"Final audio saved to: {final_audio}")
 
@@ -365,6 +377,41 @@ class LiveStreamTranscriber:
                 shutil.rmtree(self.temp_dir)
             except Exception as e:
                 self.log(f"Error cleaning up temp directory: {e}")
+
+    def _resolve_channel_and_title(self, url):
+        """Best-effort (channel, title) for a live URL.
+
+        The non-live path resolves these through the yt-dlp metadata
+        pipeline; the live downloader needs them *before* it starts, because
+        the output directory depends on the channel. Reuse the same yt-dlp
+        options (cookies included) so a bot-checked stream still resolves.
+
+        Falls back to the URL tail and a generic channel name rather than
+        failing: a live stream that cannot be described still deserves its
+        transcript, and the download itself reports the real error.
+        """
+        fallback_title = url.rstrip("/").split("/")[-1] or "live_stream"
+        try:
+            import yt_dlp
+
+            opts = {"quiet": True, "skip_download": True, "no_warnings": True}
+            if self.cookies_from_browser:
+                opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
+            if self.cookies_file:
+                opts["cookiefile"] = self.cookies_file
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
+            channel = (
+                info.get("channel")
+                or info.get("uploader")
+                or info.get("uploader_id")
+                or "unknown_channel"
+            )
+            title = info.get("title") or fallback_title
+            return channel, title
+        except Exception as e:
+            self.log(f"Could not resolve channel/title ({type(e).__name__}); using URL")
+            return "unknown_channel", fallback_title
 
     def _clean_filename(self, filename):
         """Clean filename of invalid characters and emojis."""

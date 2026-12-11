@@ -464,6 +464,11 @@ class WhisperCppAdapter(TranscriptionAdapter):
             self.CHUNK_TIMEOUT_BASE * max(1.0, chunk_seconds / self.CHUNK_SECONDS),
         )
         threads = int(kwargs.get("cpu_threads") or os.cpu_count() or 4)
+        # Layers to keep on the GPU. None and 0 both mean "CPU only", which
+        # is also what a build without a GPU backend must do: whisper-cli
+        # rejects -ngl outright, so the flag is only emitted when the caller
+        # asked for offload AND the process has a CUDA device.
+        gpu_layers = self._gpu_layers(kwargs.get("gpu_layers"), write)
 
         workdir = self._workdir(audio_file)
         try:
@@ -490,6 +495,7 @@ class WhisperCppAdapter(TranscriptionAdapter):
         segments = self._stream_chunks(
             binaries, model_file, chunks, language, temperature, threads,
             timeout, write, workdir, cache, duration, chunk_seconds,
+            gpu_layers,
         )
         info = type("Info", (), {
             "duration": duration,
@@ -521,6 +527,7 @@ class WhisperCppAdapter(TranscriptionAdapter):
         cache: Optional[str],
         duration: float,
         chunk_seconds: float,
+        gpu_layers: int = 0,
     ) -> Iterator[Segment]:
         """Transcribe piece by piece and yield the cues of each piece."""
         emitted_until = 0.0
@@ -541,7 +548,7 @@ class WhisperCppAdapter(TranscriptionAdapter):
                 if srt_text is None:
                     srt_text, elapsed = self._run_chunk(
                         binaries, model_file, chunk_path, workdir, index, language,
-                        temperature, threads, timeout, write, label,
+                        temperature, threads, timeout, write, label, gpu_layers,
                     )
                     if cache is not None:
                         self._store_chunk(cache, index, srt_text)
@@ -598,6 +605,7 @@ class WhisperCppAdapter(TranscriptionAdapter):
         timeout: float,
         write: Callable,
         label: str,
+        gpu_layers: int = 0,
     ) -> Tuple[str, float]:
         out_base = os.path.join(workdir, f"out-{index:04d}")
         srt_path = out_base + ".srt"
@@ -606,7 +614,8 @@ class WhisperCppAdapter(TranscriptionAdapter):
         elapsed = 0.0
         for binary in binaries:
             cmd = self._chunk_command(
-                binary, model_file, chunk_path, out_base, language, temperature, threads
+                binary, model_file, chunk_path, out_base, language, temperature,
+                threads, gpu_layers,
             )
             write(f"Running whisper.cpp (chunk {label}): {' '.join(cmd)}")
             result, elapsed = self._run_process(cmd, timeout, write, label)
@@ -630,7 +639,7 @@ class WhisperCppAdapter(TranscriptionAdapter):
                 )
                 cmd = self._chunk_command(
                     binary, model_file, chunk_path, out_base, language,
-                    temperature, threads,
+                    temperature, threads, gpu_layers,
                 )
                 write(f"Running whisper.cpp (chunk {label}): {' '.join(cmd)}")
                 result, elapsed = self._run_process(cmd, timeout, write, label)
@@ -779,6 +788,7 @@ class WhisperCppAdapter(TranscriptionAdapter):
         language: Optional[str],
         temperature: float,
         threads: int,
+        gpu_layers: int = 0,
     ) -> List[str]:
         # -of pins the output name; whisper-cli otherwise writes
         # <input>.srt next to the media file. The workdir keeps that
@@ -791,6 +801,13 @@ class WhisperCppAdapter(TranscriptionAdapter):
             "-osrt",
             "-t", str(threads),
         ]
+        # Layer offload. whisper-cli spells it -ngl (a long form,
+        # --gpu-layers, is not accepted by every build, so the short form is
+        # what goes on the command line). The flag is only emitted for a
+        # positive count: a build linked without CUDA rejects it outright,
+        # and 0 is the default anyway.
+        if gpu_layers:
+            cmd.extend(["-ngl", str(gpu_layers)])
         if not self._no_progress_flag:
             # -pp makes the CLI report its progress on stderr; with -np
             # the subtitle file would be the only feedback there is.
@@ -1018,6 +1035,57 @@ class WhisperCppAdapter(TranscriptionAdapter):
                 os.remove(partial)
             except OSError:
                 pass
+
+    def _gpu_layers(self, requested: Any, write: Callable) -> int:
+        """Layers to offload, resolved against what this process can use.
+
+        `requested` comes from --gpu-layers; -1 means "as many as fit",
+        which whisper-cli itself accepts. The value drops to 0 when no CUDA
+        device is visible to *this* process, because whisper-cli built
+        without a GPU backend fails the whole run on -ngl and the CPU path
+        is the useful one. A CPU-only box asking for offload gets a clear
+        message rather than a crash.
+        """
+        if requested is None:
+            return 0
+        try:
+            layers = int(requested)
+        except (TypeError, ValueError):
+            write(f"whisper.cpp: ignoring --gpu-layers={requested!r}, not a number")
+            return 0
+        if layers == 0:
+            return 0
+        if not self._cuda_visible():
+            write(
+                "whisper.cpp: --gpu-layers requested but no CUDA device is "
+                "available to this process; running on CPU"
+            )
+            return 0
+        return layers
+
+    @staticmethod
+    def _cuda_visible() -> bool:
+        """True when this process can see a CUDA device.
+
+        Deliberately independent of the torch install: whisper.cpp links
+        its own backend, and asking torch would both cost an import and
+        answer a different question when the two disagree.
+        """
+        try:
+            import torch
+
+            return bool(torch.cuda.is_available())
+        except Exception:
+            # No torch (or no CUDA build): fall back to the device nodes,
+            # which exist exactly when a driver controls a GPU here.
+            try:
+                return any(
+                    name.startswith("nvidia")
+                    for name in os.listdir("/dev")
+                    if name.startswith("nvidia")
+                )
+            except OSError:
+                return False
 
     @staticmethod
     def _number(value, env_name: str, default: float) -> float:

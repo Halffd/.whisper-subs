@@ -687,15 +687,19 @@ class TestRunner:
                 r = tr.verify_srt_file(v("meta.srt"), write=lambda m: None)
                 assert r["ok"] and r["segments"] == 1, r
 
-                # duration coverage: warning only, ok stays True
+                # duration coverage: a 1-cue transcript of a 2-hour file covers
+                # none of its audio, so it is a problem now, not just a warning
+                # — a run that stopped 3 seconds in must not be marked complete.
                 with open(v("cov.srt"), "w", encoding="utf-8") as f:
                     f.write("1\n00:00:01,000 --> 00:00:04,000\nshort bit\n\n")
                 r = tr.verify_srt_file(
                     v("cov.srt"), expected_duration=7200.0, write=lambda m: None
                 )
-                assert r["ok"], r
+                assert not r["ok"], r
                 assert (
-                    r["warnings"] and r["coverage"] is not None and r["coverage"] < 0.01
+                    r["problems"]
+                    and r["coverage"] is not None
+                    and r["coverage"] < 0.01
                 ), r
 
                 # non-sequential numbering: warning only

@@ -237,6 +237,8 @@ class WhisperSubs:
         num_speakers: Optional[int] = None,
         temperature: Optional[float] = None,
         merge_lines: bool = False,
+        keep_labels: bool = False,
+        sound_events: bool = False,
         whisperx_vad: bool = True,
         min_word_confidence: float = 0.4,
         furigana: bool = False,
@@ -313,6 +315,8 @@ class WhisperSubs:
         # Transcription settings
         self.temperature = temperature
         self.merge_lines = merge_lines
+        self.keep_labels = keep_labels
+        self.sound_events = sound_events
         # WhisperX-specific settings (vad, word confidence, furigana)
         self.whisperx_vad = whisperx_vad
         self.min_word_confidence = min_word_confidence
@@ -1945,6 +1949,8 @@ class WhisperSubs:
                 diarization_params=diarization_params,
                 temperature=self.temperature if hasattr(self, "temperature") else None,
                 merge_lines=self.merge_lines if hasattr(self, "merge_lines") else False,
+                keep_labels=getattr(self, "keep_labels", False),
+                sound_events=getattr(self, "sound_events", False),
                 start_time=getattr(self, "start_time", None),
                 end_time=getattr(self, "end_time", None),
                 mpv_auto=getattr(self, "mpv_auto", False),
@@ -2441,6 +2447,27 @@ def read_sources_from_file(filename):
         sys.exit(1)
 
 
+def _resolve_sound_events(args) -> bool:
+    """Whether to run the CNN sound-event stage for this invocation.
+
+    Three-way because the default is *conditional*: sound events are worth a
+    whole extra pass over the audio only when the tagging model is actually
+    present, and a user on a machine without it must not get a skip message
+    on every run. An explicit --sound-events / --no-sound-events always
+    wins, so a user can ask for them and be told plainly that they are
+    unavailable.
+    """
+    explicit = getattr(args, "sound_events", None)
+    if explicit is not None:
+        return bool(explicit)
+    try:
+        import sound_events
+
+        return sound_events.is_installed()
+    except Exception:
+        return False
+
+
 def build_parser():
     """Build the full CLI parser (importable for tests)."""
     # The catalog is rendered into --help so the model list is discoverable
@@ -2880,6 +2907,29 @@ Examples:
         "--merge-lines", action="store_true", help="Merge adjacent subtitle lines."
     )
     advanced_group.add_argument(
+        "-L",
+        "--labels",
+        action="store_true",
+        help="Keep non-speech cues ([MUSIC], [BLANK_AUDIO], (applause), ...) in "
+        "the output instead of dropping them.",
+    )
+    advanced_group.add_argument(
+        "--gpu-layers",
+        type=int,
+        default=None,
+        metavar="N",
+        help="whisper.cpp: offload N model layers to the GPU (0 = CPU only, "
+        "-1 = as many as fit). Requires --gpu.",
+    )
+    advanced_group.add_argument(
+        "--sound-events",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="CNN sound-event tagging: append [MUSIC], [APPLAUSE], [LAUGHTER], "
+        "… cues for audio the transcriber does not cover (needs the "
+        "audio-tagging model, ~68MB). Default: on when the model is installed.",
+    )
+    advanced_group.add_argument(
         "--start-time",
         "--start",
         type=str,
@@ -3133,6 +3183,9 @@ def main():
                     num_speakers=args.num_speakers,
                     temperature=args.temperature,
                     merge_lines=args.merge_lines,
+                    keep_labels=args.labels,
+                    gpu_layers=args.gpu_layers,
+                    sound_events=_resolve_sound_events(args),
                     start_time=args.start_time,
                     end_time=args.end_time,
                     start_force=args.start_force,
@@ -3351,6 +3404,9 @@ def main():
             num_speakers=args.num_speakers,
             temperature=args.temperature,
             merge_lines=args.merge_lines,
+            keep_labels=args.labels,
+            sound_events=_resolve_sound_events(args),
+            gpu_layers=args.gpu_layers,
             start_time=args.start_time,
             end_time=args.end_time,
             start_force=args.start_force,

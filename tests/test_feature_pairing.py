@@ -678,6 +678,344 @@ def test_gap_detection_ignores_small_holes():
     print("  [PASS] small inter-cue spacing is not reported")
 
 
+def test_music_zone_hole_is_not_removed_speech():
+    """A hole inside a music/non-speech span is not lost speech.
+
+    Music beds and instrumental passages produce no cues by design. Reading
+    them as VAD-failures would push every half-music video down the retry
+    ladder, and none of the rungs could ever produce the missing cues.
+    """
+    import os
+
+    import transcribe as T
+
+    blocks = [
+        ("00:00:00,000", "00:00:05,000", "He opened the book and"),
+        ("00:00:35,000", "00:00:40,000", "then closed it."),
+    ]
+    path = _write_srt(blocks)
+    try:
+        report = T.verify_srt_file(
+            path,
+            40.0,
+            lambda _m: None,
+            skipped_zones=[{"start": 5.0, "end": 35.0}],
+        )
+    finally:
+        os.unlink(path)
+
+    assert report["ok"] is True, report["problems"]
+    assert report.get("skipped_seconds") == 30.0, report.get("skipped_seconds")
+    assert report.get("loop_gap_seconds") == 30.0, report.get("loop_gap_seconds")
+    print("  [PASS] hole inside a music span is not flagged")
+
+
+def test_music_only_file_needs_no_speech_to_pass():
+    """A transcript of a music-only video verifies against speech alone.
+
+    Coverage is judged over *reachable* audio: the whole file is one music
+    span, so there is nothing left to cover and the denominator is zero.
+    """
+    import os
+
+    import transcribe as T
+
+    blocks = [
+        ("00:00:00,000", "00:00:30,000", "[MUSIC]"),
+        ("00:00:30,000", "00:01:00,000", "[MUSIC]"),
+        ("00:01:00,000", "00:01:30,000", "[BLANK_AUDIO]"),
+        ("00:01:30,000", "00:02:00,000", "[MUSIC]"),
+    ]
+    path = _write_srt(blocks)
+    try:
+        report = T.verify_srt_file(
+            path,
+            120.0,
+            lambda _m: None,
+            skipped_zones=[{"start": 0.0, "end": 120.0}],
+        )
+    finally:
+        os.unlink(path)
+
+    assert report["ok"] is True, report["problems"]
+    assert report["coverage"] is None, report["coverage"]
+    print("  [PASS] music-only transcript verifies against speech alone")
+
+
+def test_spoken_cue_inside_music_region_is_hallucination():
+    """Whisper inventing dialogue over a music bed must not pass.
+
+    Uniqueness cannot catch this -- invented lines are unique by definition --
+    and it is the exact failure of a music-only video, so the check is against
+    the recorded music/non-speech spans instead of the text itself.
+    """
+    import os
+
+    import transcribe as T
+
+    # Five invented lines, all inside the 0-120s instrumental, spaced at a
+    # believable cue cadence so the gap rule stays quiet and this test is
+    # about the music-region check alone.
+    blocks = [
+        ("00:00:10,000", "00:00:15,000", "invented line one"),
+        ("00:00:20,000", "00:00:25,000", "invented line two"),
+        ("00:00:30,000", "00:00:35,000", "invented line three"),
+        ("00:00:40,000", "00:00:45,000", "invented line four"),
+        ("00:00:50,000", "00:00:55,000", "invented line five"),
+    ]
+    path = _write_srt(blocks)
+    try:
+        report = T.verify_srt_file(
+            path,
+            120.0,
+            lambda _m: None,
+            skipped_zones=[{"start": 0.0, "end": 120.0}],
+        )
+    finally:
+        os.unlink(path)
+
+    assert report["ok"] is False, report
+    assert any("music/non-speech region" in p for p in report["problems"]), report[
+        "problems"
+    ]
+    print("  [PASS] speech inside a music region is flagged")
+
+
+def test_labels_inside_music_region_are_not_speech():
+    """whisper.cpp's [MUSIC] cues sit inside music regions and are fine.
+
+    They are non-speech labels, so they must not trip the check above; a
+    real instrumental produces many of them and that is the correct output.
+    """
+    import os
+
+    import transcribe as T
+
+    blocks = [
+        (f"00:{10 * i:02d}:00,000", f"00:{10 * i + 9:02d}:000", "[MUSIC]")
+        for i in range(10)
+    ] + [("00:02:00,000", "00:02:05,000", "[BLANK_AUDIO]")]
+    path = _write_srt(blocks)
+    try:
+        report = T.verify_srt_file(
+            path,
+            130.0,
+            lambda _m: None,
+            skipped_zones=[{"start": 0.0, "end": 130.0}],
+        )
+    finally:
+        os.unlink(path)
+
+    assert report["ok"] is True, report["problems"]
+    print("  [PASS] label cues inside music regions stay valid")
+
+
+def test_music_regions_invert_speech_regions():
+    """`music_regions()` is the complement of the speech detector.
+
+    Regions unsorted/overlapping in, sorted non-overlapping out; a hole
+    inside a music span must be absent from the speech list.
+    """
+    import speech_detect as sd
+
+    # speech occupies 0-50 and 80-120 of a 180s file; music is 50-80 and
+    # 120-180, with the 2-second sliver between cues dropped by min_seconds.
+    speech = [(0.0, 50.0), (80.0, 120.0)]
+    music = sd.invert_regions(speech, 180.0, min_seconds=3.0)
+
+    assert music == [(50.0, 80.0), (120.0, 180.0)], music
+    # Overlapping input coalesces rather than emitting duplicates.
+    assert sd.invert_regions([(0.0, 20.0), (10.0, 60.0)], 100.0) == [
+        (60.0, 100.0)
+    ]
+    print("  [PASS] music regions are the complement of speech regions")
+
+
+def test_keep_labels_controls_non_speech_cues():
+    """--labels keeps [MUSIC]/[BLANK_AUDIO] cues; the default drops them.
+
+    The toggle is the only thing standing between a music-heavy video and a
+    file where every instrumental stretch is a [MUSIC] cue. Both directions
+    must keep real speech either way, so the test pins all three cases.
+    """
+    import transcribe as T
+
+    class _Seg:
+        def __init__(self, start, text):
+            self.start = start
+            self.end = start + 2.0
+            self.text = text
+
+    segments = [
+        _Seg(0.0, "[MUSIC]"),
+        _Seg(2.0, "hello there"),
+        _Seg(4.0, "[BLANK_AUDIO]"),
+        _Seg(6.0, "(applause)"),
+        _Seg(8.0, "more talk"),
+    ]
+
+    def written(keep_labels):
+        # The same predicate the two writers apply, in isolation.
+        return [
+            s.text
+            for s in segments
+            if keep_labels or not T.is_non_speech_label(s.text)
+        ]
+
+    dropped = written(False)
+    kept = written(True)
+
+    assert dropped == ["hello there", "more talk"], dropped
+    assert len(kept) == 5, kept
+    assert "[MUSIC]" in kept and "[BLANK_AUDIO]" in kept, kept
+    print("  [PASS] --labels toggles non-speech cues, speech always kept")
+
+
+def test_gpu_layers_flag_and_cpu_fallback():
+    """--gpu-layers offloads layers, but only when CUDA is visible.
+
+    whisper-cli built without a GPU backend rejects -ngl outright, so a
+    CPU-only box that asks for offload must run on CPU instead of failing
+    the whole transcription. Both directions are pinned.
+    """
+    from adapters.whispercpp_adapter import WhisperCppAdapter
+
+    adapter = WhisperCppAdapter.__new__(WhisperCppAdapter)
+    adapter._no_progress_flag = False
+
+    real_cuda = WhisperCppAdapter._cuda_visible
+    try:
+        # No GPU here: the request is refused with a message, not a crash.
+        WhisperCppAdapter._cuda_visible = staticmethod(lambda: False)
+        messages = []
+        assert adapter._gpu_layers(32, messages.append) == 0
+        assert any("no CUDA device" in m for m in messages), messages
+        # A plain 0 never consults the driver at all.
+        assert adapter._gpu_layers(0, lambda _m: None) == 0
+        # None (flag not passed) is the same request.
+        assert adapter._gpu_layers(None, lambda _m: None) == 0
+        # A non-numeric value is dropped with a message.
+        assert adapter._gpu_layers("lots", lambda _m: None) == 0
+
+        # GPU present: the count reaches the command line as -ngl.
+        WhisperCppAdapter._cuda_visible = staticmethod(lambda: True)
+        for layers in (0, 8, -1):
+            cmd = adapter._chunk_command(
+                "whisper-cli", "m.bin", "c.wav", "o", "en", 0.0, 4, layers
+            )
+            joined = " ".join(cmd)
+            if layers:
+                assert f"-ngl {layers}" in joined, joined
+            else:
+                assert "-ngl" not in joined, joined
+    finally:
+        WhisperCppAdapter._cuda_visible = real_cuda
+    print("  [PASS] --gpu-layers offloads when CUDA is visible, CPU-safe otherwise")
+
+
+def test_sound_event_cues_are_numbered_after_speech():
+    """Sound events append to an existing SRT, never overwriting cues.
+
+    The CNN stage runs after the transcriber, so numbering must continue
+    from the highest number already in the file, and the labels must come
+    out in the [LABEL] convention the player already understands.
+    """
+    import os
+    import tempfile
+
+    import transcribe as T
+
+    class _Event:
+        def __init__(self, start, end, label, prob):
+            self.start, self.end, self.label, self.prob = start, end, label, prob
+
+        @property
+        def text(self):
+            return f"[{self.label.upper()}]"
+
+    class _FakeSoundEvents:
+        @staticmethod
+        def detect_events(audio_file, **kwargs):
+            return [
+                _Event(0.0, 10.0, "silence", 0.55),
+                _Event(10.0, 20.0, "beep, bleep", 0.86),
+                _Event(22.0, 30.0, "sine wave", 0.95),
+            ]
+
+        @staticmethod
+        def merge_adjacent(events):
+            return events
+
+    real_events = getattr(T, "_write_sound_event_cues", None)
+    try:
+        import sound_events
+
+        real_detect = sound_events.detect_events
+        sound_events.detect_events = _FakeSoundEvents.detect_events
+        real_merge = sound_events.merge_adjacent
+        sound_events.merge_adjacent = _FakeSoundEvents.merge_adjacent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srt = os.path.join(tmp, "v.srt")
+            with open(srt, "w", encoding="utf-8") as f:
+                f.write(
+                    "1\n00:00:00,000 --> 00:00:05,000\nhello there\n\n"
+                    "2\n00:00:06,000 --> 00:00:10,000\nand goodbye\n\n"
+                )
+            added = T._write_sound_event_cues("x.wav", srt, lambda _m: None)
+            assert added == 3, added
+
+            body = open(srt, encoding="utf-8").read()
+            # Speech cues survive untouched.
+            assert "hello there" in body and "and goodbye" in body
+            # Sound cues follow them, numbered from 3.
+            assert "[SILENCE]" in body and "[BEEP, BLEEP]" in body
+            assert "\n3\n" in body and "\n5\n" in body
+            # A suffix window still produces a cue: the tail is real audio.
+            assert "00:00:22,000 --> 00:00:30,000" in body, body
+    finally:
+        if real_events is None:
+            import sound_events as _se
+
+            _se.detect_events = real_detect
+            _se.merge_adjacent = real_merge
+    print("  [PASS] sound-event cues append and renumber after speech")
+
+
+def test_sound_events_default_follows_model_availability():
+    """The flag is on only when the tagging model is actually installed.
+
+    Auto-enable that ignored the model would print a skip message on every
+    run on a machine without the 68MB weights, which is worse than off.
+    """
+    import sound_events
+
+    import whisper_subs
+
+    parser = whisper_subs.build_parser()
+    explicit_on = parser.parse_args(["large-v3", "x.mp4", "--sound-events"])
+    explicit_off = parser.parse_args(["large-v3", "x.mp4", "--no-sound-events"])
+    default = parser.parse_args(["large-v3", "x.mp4"])
+
+    # An explicit request wins in both directions.
+    real = sound_events.is_installed
+    try:
+        sound_events.is_installed = lambda: True
+        assert whisper_subs._resolve_sound_events(explicit_on) is True
+        assert whisper_subs._resolve_sound_events(explicit_off) is False
+        # No explicit request: the model decides.
+        assert whisper_subs._resolve_sound_events(default) is True
+
+        sound_events.is_installed = lambda: False
+        assert whisper_subs._resolve_sound_events(default) is False
+        # ...but an explicit --sound-events still resolves True, so the user
+        # gets a clear "model not installed" rather than silent nothing.
+        assert whisper_subs._resolve_sound_events(explicit_on) is True
+    finally:
+        sound_events.is_installed = real
+    print("  [PASS] sound events auto-on only when the model is present")
+
+
 def test_try_transcribe_callers_use_keywords():
     """Every try_transcribe(...) call must name its arguments.
 

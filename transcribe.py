@@ -66,6 +66,42 @@ _GAP_PROBLEM_SECONDS = 20.0
 # the loop and lost every real cue after it.
 _LOOP_SKIP_MARGIN_SECONDS = 2.0
 
+# A resumed pass re-visits audio the transcript already covers, so a hole
+# there is a deliberate skip, not a removed syllable: verification must not
+# treat it as speech the pipeline lost.
+_LOOP_HOLE_MAX_SECONDS = 60.0
+
+# Verification insists a finished SRT covers a usable share of its audio.
+# Truncating at a loop point is expected (audio past a hallucination run is
+# unreachable), so the requirement is waived past the last skipped zone.
+_COVERAGE_PROBLEM_RATIO = 0.2
+_COVERAGE_WARN_RATIO = 0.9
+
+# A hallucination loop is compared across retries by the audio it burned.
+# Two loops are the "same" when their starts are this close, which lets a
+# retry budget be spent per hot spot instead of per run: a third genuinely
+# new loop still earns its own retries.
+_LOOP_SPOT_TOLERANCE_SECONDS = 15.0
+_MAX_LOOP_ATTEMPTS_PER_SPOT = 2
+
+# A skip zone's edges do not have to land exactly on the cue they were
+# recorded next to: the SRT trim keeps the last *complete* block, so the cue
+# that starts the hole can sit up to a cue length either side. This margin
+# absorbs that without excusing holes the zone does not actually contain.
+_ZONE_MARGIN_SECONDS = 1.0
+
+# A partial subtitle at or above this coverage of its reachable audio is
+# adopted instead of being discarded when the model ladder starts. A smaller
+# model re-transcribes from scratch, and the resume metadata no longer matches,
+# so the 1530 cues a loop-truncated run already paid for would be erased.
+_PARTIAL_KEEP_COVERAGE = 0.6
+
+# Spoken cues found inside a span the audio detector called non-speech. One
+# or two is whisper transcribing a song's intro riff; from here up it is
+# inventing dialogue over a music bed, and no amount of duplication is needed
+# to make that a defect.
+_MUSIC_SPEECH_PROBLEM_COUNT = 3
+
 
 def ends_sentence(text: str) -> bool:
     """True when a cue's text closes a thought, so a following hole is normal."""
@@ -384,6 +420,9 @@ def verify_srt_file(
     srt_path: str,
     expected_duration: Optional[float] = None,
     write: Callable = print,
+    skipped_zones: Optional[List[Dict[str, float]]] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Final verification before a transcription is marked complete.
 
@@ -395,13 +434,30 @@ def verify_srt_file(
     - hallucinations: a phrase repeated inside a segment, identical
       segments repeated in a row, over half the file duplicated, or a
       near-duplicate variant loop anywhere in the file
-    - duration: how much of the audio the subtitles cover (warning only —
-      quiet media legitimately produces few segments)
+    - duration: how much of the audio the subtitles cover
+
+    ``skipped_zones`` lists ``{"start", "end"}`` audio ranges the pipeline
+    deliberately gave up on (a hallucination-loop resume point, or a
+    truncated two-pass window). A hole opening inside one of them is the
+    intended state — the cue before it was cut when the loop was trimmed —
+    so it is neither a removed-speech problem nor counted against coverage.
 
     Returns a report dict:
         {"ok", "problems", "warnings", "segments", "last_end", "coverage"}
     ok is True only when problems is empty. Warnings never block completion.
     """
+    # The transcription window itself is skipped audio: nothing outside it was
+    # ever asked for, so it must not count as uncovered.
+    zones: List[Dict[str, float]] = [
+        {"start": float(z.get("start", 0.0)), "end": float(z.get("end", 0.0))}
+        for z in (skipped_zones or [])
+    ]
+    window_start = parse_time_to_seconds(start_time) or 0.0
+    window_end = parse_time_to_seconds(end_time)
+    if window_end is not None and window_end > window_start:
+        zones.append({"start": 0.0, "end": window_start})
+    skipped_zones = zones
+
     report = {
         "ok": False,
         "problems": [],
@@ -409,6 +465,8 @@ def verify_srt_file(
         "segments": 0,
         "last_end": 0.0,
         "coverage": None,
+        "skipped_seconds": 0.0,
+        "loop_gap_seconds": 0.0,
     }
     problems = report["problems"]
     warnings = report["warnings"]
@@ -539,6 +597,34 @@ def verify_srt_file(
             f"hallucination: only {len(set(norm))} unique of {len(spoken)} segments"
         )
 
+    # --- speech where the detector said there was none
+    # A label cue repeating across a file is normal (whisper.cpp writes
+    # [MUSIC] for every instrumental stretch). Spoken text inside a span the
+    # speech detector called non-speech is not: it means whisper invented
+    # dialogue over a music bed. Uniqueness cannot see this -- invented lines
+    # are unique by definition -- so it is checked separately, against the
+    # music zones.
+    if skipped_zones:
+        invented = [
+            seg
+            for seg in spoken
+            if any(
+                z["start"] <= seg["start"] < z["end"] for z in skipped_zones
+            )
+        ]
+        if invented and len(invented) >= _MUSIC_SPEECH_PROBLEM_COUNT:
+            first = invented[0]
+            problems.append(
+                f"hallucination: {len(invented)} spoken cue(s) inside "
+                f"{sum(1 for z in skipped_zones)} music/non-speech region(s), "
+                f"first at {first['start']:.0f}s "
+                f"('{first['text'][:40]}')"
+            )
+        elif invented:
+            warnings.append(
+                f"{len(invented)} spoken cue(s) inside music/non-speech regions"
+            )
+
     # near-duplicate variant loop anywhere in the file (sliding 20-block
     # window keeps the O(n^2) cluster scan bounded)
     window = [(t, seg["end"]) for t, seg in zip(norm, spoken)]
@@ -551,15 +637,33 @@ def verify_srt_file(
             )
             break
 
-    # --- duration coverage (warning only)
+    # --- duration coverage
+    # Audio the pipeline deliberately skipped (a hallucination-loop resume
+    # point, or a << start_time / end_time>> window) cannot be transcribed by
+    # any model, so it is subtracted before judging how much of what *could*
+    # be covered actually was.
     report["segments"] = len(segments)
     report["last_end"] = max(s["end"] for s in segments)
-    if expected_duration and expected_duration > 0:
-        report["coverage"] = min(1.0, report["last_end"] / expected_duration)
-        if report["coverage"] < 0.2:
+    report["skipped_seconds"] = round(
+        sum(max(0.0, min(z["end"], expected_duration) - z["start"])
+            for z in skipped_zones), 2
+    )
+    reachable = max(0.0, (expected_duration or 0.0) - report["skipped_seconds"])
+    if reachable <= 0:
+        # A window that started past a hallucination loop leaves nothing
+        # reachable; coverage would be a division by zero.
+        report["coverage"] = None
+    else:
+        report["coverage"] = min(1.0, report["last_end"] / reachable)
+        if report["coverage"] < _COVERAGE_PROBLEM_RATIO:
+            problems.append(
+                f"transcript covers only {report['coverage']:.0%} of the "
+                f"{reachable:.0f}s of audio it could transcribe"
+            )
+        elif report["coverage"] < _COVERAGE_WARN_RATIO:
             warnings.append(
                 f"covers only {report['coverage']:.0%} of "
-                f"{expected_duration:.0f}s audio"
+                f"{reachable:.0f}s transcribable audio"
             )
 
     # --- gaps: audio the transcript never covers.
@@ -592,12 +696,36 @@ def verify_srt_file(
             f"{len(gaps)} gap(s) totalling {report['total_gap_seconds']:.0f}s, "
             f"largest {largest['seconds']:.0f}s at {largest['from']:.0f}s"
         )
-        if len(mid_sentence_gaps) >= _GAP_PROBLEM_COUNT and (
-            report["mid_sentence_gap_seconds"] >= _GAP_PROBLEM_SECONDS
+        # A hole inside a skip zone is a deliberate re-visit: the cue before it
+        # was truncated mid-sentence when the hallucination run was trimmed, so
+        # the punctuation that would close the thought was never written. That
+        # is the pipeline's intended state, not speech the filter removed.
+        # Containment only: a loose per-side tolerance would let one narrow
+        # zone excuse every unrelated hole along the file, which defeats the
+        # check. The margin only absorbs the trim landing a frame either side.
+        hard_mid = []
+        for gap in mid_sentence_gaps:
+            skip = next(
+                (
+                    z
+                    for z in skipped_zones
+                    if gap["from"] >= z["start"] - _ZONE_MARGIN_SECONDS
+                    and gap["to"] <= z["end"] + _ZONE_MARGIN_SECONDS
+                ),
+                None,
+            )
+            if skip is None:
+                hard_mid.append(gap)
+            else:
+                report["loop_gap_seconds"] = round(
+                    report.get("loop_gap_seconds", 0.0) + gap["seconds"], 2
+                )
+        if len(hard_mid) >= _GAP_PROBLEM_COUNT and (
+            sum(g["seconds"] for g in hard_mid) >= _GAP_PROBLEM_SECONDS
         ):
             problems.append(
-                f"speech likely removed: {len(mid_sentence_gaps)} gap(s) open "
-                f"mid-sentence, {report['mid_sentence_gap_seconds']:.0f}s total "
+                f"speech likely removed: {len(hard_mid)} gap(s) open "
+                f"mid-sentence, {sum(g['seconds'] for g in hard_mid):.0f}s total "
                 f"({detail})"
             )
         else:
@@ -701,6 +829,9 @@ def _transcribe_with_adapter(
     diarize_engine: Optional[str] = None,
     vad_engine: Optional[str] = None,
     vad_params_extra: Optional[Dict[str, str]] = None,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
     **kwargs,
 ) -> bool:
     """Transcribe using the adapter system (for all prefixed models).
@@ -854,6 +985,10 @@ def _transcribe_with_adapter(
             for segment in segments:
                 if _STOP_REQUESTED:
                     break
+                # Non-speech markers are dropped by default and kept by
+                # --labels, matching the local path's behaviour.
+                if not keep_labels and is_non_speech_label(segment.text):
+                    continue
                 # The offset is applied here, not before the loop: a
                 # streaming adapter only produces segments while it runs.
                 if start_offset_seconds > 0:
@@ -886,10 +1021,10 @@ def _transcribe_with_adapter(
                 last_segment_end = segment.end
                 if speaker_turns:
                     diarize.assign_speakers([segment], speaker_turns)
-                start_time = format_timestamp(segment.start if segment.start > 0 else 0)
-                end_time = format_timestamp(segment.end if segment.end > 0 else 0)
+                cue_start = format_timestamp(segment.start if segment.start > 0 else 0)
+                cue_end = format_timestamp(segment.end if segment.end > 0 else 0)
                 srt.write(f"{segment_count}\n")
-                srt.write(f"{start_time} --> {end_time}\n")
+                srt.write(f"{cue_start} --> {cue_end}\n")
                 srt.write(f"{segment.text}\n\n")
                 # Flush per cue: a reader (player, api) has to see the
                 # file grow while the model is still running.
@@ -898,7 +1033,7 @@ def _transcribe_with_adapter(
                     mpv_launched = True
                     launch_live_preview()
                 if show_segments:
-                    log_segment_line(write, start_time, segment.text)
+                    log_segment_line(write, cue_start, segment.text)
         finally:
             try:
                 signal.signal(signal.SIGINT, old_sigint)
@@ -915,6 +1050,16 @@ def _transcribe_with_adapter(
             except OSError:
                 pass
             srt.close()
+
+        # --- sound events (CNN stage) ---
+        # Written after the speech loop so they share the file with cues the
+        # transcriber produced, numbered after them, and are subject to the
+        # same .unfinished -> final rename. Only when the caller asked for
+        # them: they cost a whole extra pass over the audio plus 68MB.
+        if sound_events and not _STOP_REQUESTED and not loop_detected:
+            _write_sound_event_cues(
+                audio_file, real_srt, write, start_offset_seconds
+            )
 
         if _STOP_REQUESTED:
             write(
@@ -960,7 +1105,11 @@ def _transcribe_with_adapter(
             except Exception as e:
                 write(f"MPV IPC reload failed: {e}")
 
-        report = verify_srt_file(real_srt, write=write)
+        report = verify_srt_file(
+            real_srt,
+            write=write,
+            skipped_zones=_zones_for(real_srt),
+        )
         if not report["ok"] and not keep_unfinished:
             write("Verification failed — not marking transcription as complete")
             return False
@@ -1154,6 +1303,380 @@ def _trim_srt_to_timestamp(srt_path: str, max_end_seconds: float):
 def _loop_skip_path(unfinished_srt: str) -> str:
     """Marker file recording audio to skip after a hallucination loop."""
     return unfinished_srt.replace(".srt", ".loop_skip")
+
+
+def _same_spot(spots: Optional[List[float]], loop_timestamp: float) -> bool:
+    """True when a loop at ``loop_timestamp`` was already seen this run.
+
+    Comparing by proximity rather than equality: the same hallucination
+    re-triggers a few seconds earlier or later on each pass, depending on
+    where the previous trim ended.
+    """
+    return any(
+        abs(spot - loop_timestamp) <= _LOOP_SPOT_TOLERANCE_SECONDS
+        for spot in (spots or [])
+    )
+
+
+def _music_zone_path(unfinished_srt: str) -> str:
+    """Marker file listing audio the speech detector called non-speech."""
+    return unfinished_srt.replace(".srt", ".music_zones")
+
+
+def _record_music_zones(unfinished_srt: str, zones: List[Dict[str, float]]) -> None:
+    """Persist music/non-speech spans beside the subtitle.
+
+    Music beds and silence produce no cues by design, so the verifier must
+    not read a hole in one as lost speech. The spans are recorded once per
+    file and merged with the loop-skip zones at verification time.
+    """
+    if not zones:
+        return
+    existing = _read_music_zones(unfinished_srt)
+    merged = existing + [
+        {"start": float(z.get("start", 0.0)), "end": float(z.get("end", 0.0))}
+        for z in zones
+    ]
+    try:
+        with open(_music_zone_path(unfinished_srt), "w", encoding="utf-8") as zf:
+            zf.write(json.dumps({"zones": _merge_zones(merged)}))
+    except OSError as e:
+        print(f"Warning: Could not record music zones: {e}")
+
+
+def _read_music_zones(unfinished_srt: str) -> List[Dict[str, float]]:
+    path = _music_zone_path(unfinished_srt)
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as zf:
+            data = json.loads(zf.read().strip())
+    except (OSError, TypeError, ValueError):
+        return []
+    zones = data.get("zones") if isinstance(data, dict) else None
+    if not isinstance(zones, list):
+        return []
+    out: List[Dict[str, float]] = []
+    for zone in zones:
+        try:
+            start = float(zone["start"])
+            end = float(zone["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end > start:
+            out.append({"start": start, "end": end})
+    return out
+
+
+def _clear_music_zones(unfinished_srt: str) -> None:
+    try:
+        os.remove(_music_zone_path(unfinished_srt))
+    except OSError:
+        pass
+
+
+def _merge_zones(zones: List[Dict[str, float]]) -> List[Dict[str, float]]:
+    """Sort and coalesce overlapping spans into a minimal list."""
+    ordered = sorted((z["start"], z["end"]) for z in zones if z["end"] > z["start"])
+    if not ordered:
+        return []
+    merged: List[List[float]] = [list(ordered[0])]
+    for start, end in ordered[1:]:
+        if start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [{"start": a, "end": b} for a, b in merged]
+
+
+def _detect_music_zones(
+    file: str, unfinished_srt: str, write: Callable
+) -> List[Dict[str, float]]:
+    """Non-speech spans of the audio, or [] when detection is unavailable.
+
+    Best-effort by design: a missing numpy or an undecodable file must not
+    abort a transcription, and the consumer already treats an empty list as
+    "no extra zones" rather than "no music".
+    """
+    try:
+        import speech_detect
+    except Exception as e:
+        write(f"Music detection unavailable ({type(e).__name__}), skipping")
+        return []
+    try:
+        regions = speech_detect.music_regions(
+            file, write=lambda m: write(m) if m.startswith("music") else None
+        )
+    except Exception as e:
+        write(f"Music detection failed ({e}), skipping")
+        return []
+    return [
+        {"start": float(a), "end": float(b)} for a, b in regions if b > a
+    ]
+
+
+def _write_sound_event_cues(
+    audio_file: str,
+    srt_path: str,
+    write: Callable,
+    offset_seconds: float = 0.0,
+    threshold: float = 0.25,
+    top_k: int = 3,
+) -> int:
+    """Append ``[LABEL]`` cues for sound events to an existing SRT.
+
+    The CNN stage runs *after* the transcriber, so its cues are appended to
+    the file with numbering that continues from the speech cues already in
+    it. Returns how many cues were added.
+
+    Failures are silent-but-reported: the events are an enrichment, and a
+    missing model, a broken decoder, or an model that errors mid-file must
+    never fail a transcription that otherwise succeeded.
+    """
+    try:
+        import sound_events
+    except Exception as e:
+        write(f"Sound-event detection unavailable ({type(e).__name__})")
+        return 0
+
+    try:
+        events = sound_events.detect_events(
+            audio_file,
+            write=write,
+            threshold=threshold,
+            top_k=top_k,
+        )
+    except Exception as e:
+        write(f"Sound-event detection failed ({e})")
+        return 0
+
+    events = sound_events.merge_adjacent(events)
+    if not events:
+        return 0
+
+    # Numbering continues from whatever the file already holds: cues are
+    # appended, not inserted, so a player sees them after the speech.
+    existing = 0
+    with open(srt_path, "r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            if line.strip().isdigit():
+                existing = max(existing, int(line.strip()))
+
+    added = 0
+    try:
+        with open(srt_path, "a", encoding="utf-8") as handle:
+            for event in events:
+                start = event.start + offset_seconds
+                end = event.end + offset_seconds
+                if end <= start:
+                    continue
+                existing += 1
+                handle.write(f"{existing}\n")
+                handle.write(
+                    f"{format_timestamp_srt(start)} --> "
+                    f"{format_timestamp_srt(end)}\n"
+                )
+                handle.write(f"{event.text}\n\n")
+                added += 1
+    except OSError as e:
+        write(f"Could not append sound-event cues: {e}")
+        return added
+
+    if added:
+        write(
+            f"Added {added} sound-event cue(s): "
+            + ", ".join(sorted({e.text for e in events}))
+        )
+    else:
+        write("No sound-event cues to add")
+    return added
+
+
+def _zones_for(srt_path: str) -> List[Dict[str, float]]:
+    """Every skip zone a subtitle's verifier must know about, merged.
+
+    Loop skips (audio the pipeline gave up on) and music/non-speech spans
+    (audio with nothing to transcribe) are judged the same way by the
+    verifier, so they are combined here rather than at each call site.
+    """
+    zones = _read_skipped_zones(srt_path) + _read_music_zones(srt_path)
+    return _merge_zones(zones) if zones else []
+
+
+def _unfinished_path(srt_file: str) -> str:
+    return srt_file.replace(".srt", ".unfinished.srt")
+
+
+def _partial_progress(srt_file: str) -> Optional[str]:
+    """One-line description of a salvageable partial subtitle, or None.
+
+    The partial lives in the `.unfinished.srt` beside the final name while a
+    run is alive, and at the final name once a previous run adopted it.
+    """
+    for path in (_unfinished_path(srt_file), srt_file):
+        if os.path.exists(path) and os.path.getsize(path) > 10:
+            last_end, count = get_srt_resume_info(path)
+            if count > 0 and last_end > 1.0:
+                return (
+                    f"Keeping {os.path.basename(path)}: {count} cues ending at "
+                    f"{last_end:.0f}s"
+                )
+            return None
+    return None
+
+
+def _partial_coverage(
+    srt_file: str,
+    file: str,
+    start_time: Optional[str],
+    end_time: Optional[str],
+) -> Optional[float]:
+    """Coverage of a partial subtitle against its reachable audio, or None.
+
+    None means the audio length is unknown, which must not be confused with
+    "no coverage" — the ladder decision turns on this number.
+    """
+    path = _unfinished_path(srt_file)
+    if not os.path.exists(path) or os.path.getsize(path) <= 10:
+        return None
+    expected = _audio_window_duration(file, start_time, end_time)
+    if not expected:
+        return None
+    zones = _read_skipped_zones(path)
+    reachable = max(
+        0.0, expected - sum(max(0.0, z["end"] - z["start"]) for z in zones)
+    )
+    if reachable <= 0:
+        return None
+    last_end, count = get_srt_resume_info(path)
+    if count <= 0:
+        return None
+    return min(1.0, last_end / reachable)
+
+
+def _adopt_partial_after_loop(
+    srt_file: str,
+    file: str,
+    start_time: Optional[str],
+    end_time: Optional[str],
+    write: Callable,
+    keep_unfinished: bool,
+) -> bool:
+    """Finalize a substantial partial instead of restarting from scratch.
+
+    Used when a run stops on a hallucination loop and the model ladder is
+    about to begin: shrinking the model cannot get past the same loop, so the
+    cues already written are the best available transcript.
+    """
+    return _finalize_after_loop(
+        _unfinished_path(srt_file),
+        srt_file,
+        file,
+        start_time,
+        end_time,
+        write,
+        keep_unfinished,
+    )
+
+
+def _finalize_after_loop(
+    unfinished_srt: str,
+    srt_file: str,
+    file: str,
+    start_time: Optional[str],
+    end_time: Optional[str],
+    write: Callable,
+    keep_unfinished: bool,
+) -> bool:
+    """Mark a partial subtitle complete, or refuse when verification fails.
+
+    Called when the retry budget for a hot spot is spent. The cues before the
+    loop are still a valid transcript, so they are kept and verified against
+    *reachable* audio only — everything past the last skip point was never
+    transcribed and cannot be by any other model.
+    """
+    write("Keeping partial SRT after exhausting loop retries")
+    if not os.path.exists(unfinished_srt) or os.path.getsize(unfinished_srt) <= 10:
+        return False
+    zones = _zones_for(unfinished_srt)
+    expected = _audio_window_duration(file, start_time, end_time)
+    report = verify_srt_file(
+        unfinished_srt,
+        expected_duration=expected,
+        write=write,
+        skipped_zones=zones,
+        start_time=start_time,
+        end_time=end_time,
+    )
+    if not report["ok"] and not keep_unfinished:
+        write("Verification failed — not marking transcription as complete")
+        return False
+    if keep_unfinished:
+        return True
+    if os.path.islink(srt_file):
+        os.remove(srt_file)
+    if os.path.exists(srt_file):
+        os.remove(srt_file)
+    os.rename(unfinished_srt, srt_file)
+    make_files(srt_file)
+    return True
+
+
+def _record_skipped_zone(
+    unfinished_srt: str, start: float, end: float
+) -> None:
+    """Remember a range of audio the pipeline gave up on.
+
+    Written beside the retry marker so a later verification can tell a
+    hole inside a skip zone (intended, the loop was trimmed) from a hole in
+    the middle of useful audio (speech lost). Zones accumulate: a file that
+    loops three times has three, and each one is judged on its own.
+    """
+    if end <= 0:
+        return
+    path = _loop_skip_path(unfinished_srt) + ".zones"
+    zones = _zones_for(unfinished_srt)
+    if any(z["start"] == start and z["end"] == end for z in zones):
+        return
+    zones.append({"start": float(start), "end": float(end)})
+    try:
+        with open(path, "w", encoding="utf-8") as zf:
+            zf.write(json.dumps({"zones": zones}))
+    except OSError as e:
+        print(f"Warning: Could not record skipped zone: {e}")
+
+
+def _read_skipped_zones(unfinished_srt: str) -> List[Dict[str, float]]:
+    """Zones recorded for this subtitle file, or [] when none."""
+    path = _loop_skip_path(unfinished_srt) + ".zones"
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as zf:
+            data = json.loads(zf.read().strip())
+    except (OSError, TypeError, ValueError):
+        return []
+    zones = data.get("zones") if isinstance(data, dict) else None
+    if not isinstance(zones, list):
+        return []
+    out: List[Dict[str, float]] = []
+    for zone in zones:
+        try:
+            start = float(zone["start"])
+            end = float(zone["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end > start:
+            out.append({"start": start, "end": end})
+    return out
+
+
+def _clear_skipped_zones(unfinished_srt: str) -> None:
+    """Drop the skip-zone record when a fresh run wipes the subtitle."""
+    try:
+        os.remove(_loop_skip_path(unfinished_srt) + ".zones")
+    except OSError:
+        pass
 
 
 def _parse_loop_detect(path: str) -> Tuple[float, float]:
@@ -1358,6 +1881,10 @@ def transcribe_audio(
     start_force: bool = False,
     temperature: float = 0.0,
     merge_lines: bool = False,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
+    gpu_layers: Optional[int] = None,
     # Parameters for compatibility; ignored for API
     vad_filter: bool = False,
     vad_params: Optional[Dict[str, Any]] = None,
@@ -1415,6 +1942,10 @@ def transcribe_audio(
                     start_offset_seconds=start_seconds,
                     temperature=temperature,
                     merge_lines=merge_lines,
+                    keep_labels=keep_labels,
+                    sound_events=sound_events,
+                    audio_analysis=audio_analysis,
+                    gpu_layers=gpu_layers,
                     vad_filter=vad_filter,
                     vad_params=vad_params,
                     mpv_ipc_reload=mpv_ipc_reload,
@@ -1703,6 +2234,14 @@ def transcribe_audio(
 
             seg_idx = 0
             for segment in result_segments:
+                # Non-speech markers ([MUSIC], [BLANK_AUDIO], ...) are dropped
+                # by default: they are not dialogue and would flood the file on
+                # a music-heavy video. --labels keeps them, which is what a
+                # user transcribing a half-instrumental video wants so the
+                # player shows where the music is.
+                if not keep_labels and is_non_speech_label(segment.text):
+                    continue
+
                 # Track compression ratio failures from faster-whisper segments
                 if (
                     hasattr(segment, "compression_ratio")
@@ -1858,6 +2397,9 @@ def transcribe_audio(
                         "vad_params": vad_params,
                         "temperature": temperature,
                         "merge_lines": merge_lines,
+                "keep_labels": keep_labels,
+                "sound_events": sound_events,
+                "gpu_layers": gpu_layers,
                         "time_range": {"start": start_time, "end": end_time}
                         if start_time or end_time
                         else None,
@@ -1890,6 +2432,10 @@ def transcribe_audio(
                 end_time=end_time,
                 temperature=temperature,
                 merge_lines=merge_lines,
+            keep_labels=keep_labels,
+            sound_events=sound_events,
+            audio_analysis=audio_analysis,
+            gpu_layers=gpu_layers,
                 vad_filter=vad_filter,
                 vad_params=vad_params,
                 mpv_ipc_reload=mpv_ipc_reload,
@@ -1999,6 +2545,10 @@ def process_create(
     diarization_params: Optional[Dict[str, Any]] = None,
     temperature: float = 0,
     merge_lines: bool = False,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
+    gpu_layers: Optional[int] = None,
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     start_force: bool = False,
@@ -2049,6 +2599,10 @@ def process_create(
             start_force=start_force,
             temperature=temperature,
             merge_lines=merge_lines,
+            keep_labels=keep_labels,
+            sound_events=sound_events,
+            audio_analysis=audio_analysis,
+            gpu_layers=gpu_layers,
             vad_filter=vad_filter,
             vad_params=vad_params,
             mpv_ipc_reload=mpv_ipc_reload,
@@ -2081,8 +2635,16 @@ def process_create(
     if device == "cuda" and auto:
         chooser = WhisperModelChooser()
         best = chooser.choose_best_model(english_only="en" in model_name)
-        model_name = best["model"]
-        compute_type = best["compute_type"]
+        if best is None:
+            # No GPU (or nvidia-smi died -- Ctrl+C does that mid-query) and
+            # no model fits: keep the caller's model and fall through to the
+            # CPU rung below rather than subscripting None.
+            write("No model fits the available GPU; using the requested model")
+            device = "cpu"
+            compute_type = "int8"
+        else:
+            model_name = best["model"]
+            compute_type = best["compute_type"]
         write(f"Selected model: {model_name} {compute_type}")
     compute_type = "int8"
     if not model_name in model_names:
@@ -2110,6 +2672,10 @@ def process_create(
             diarization_params=diarization_params,
             temperature=temperature,
             merge_lines=merge_lines,
+            keep_labels=keep_labels,
+            sound_events=sound_events,
+            audio_analysis=audio_analysis,
+            gpu_layers=gpu_layers,
             start_time=start_time,
             end_time=end_time,
             start_force=start_force,
@@ -2126,6 +2692,26 @@ def process_create(
         )
         if success:
             return True
+
+        # A substantial partial survives every rung below: changing models
+        # invalidates the resume metadata and truncates the subtitle to zero,
+        # throwing away hours of work for a retry that repeats the same
+        # hallucination loop. When most of the file is already transcribed
+        # there is nothing for a smaller model to salvage.
+        kept = _partial_progress(srt_file)
+        if kept is not None:
+            coverage = _partial_coverage(srt_file, file, start_time, end_time)
+            if coverage is not None and coverage >= _PARTIAL_KEEP_COVERAGE:
+                write(kept)
+                return _adopt_partial_after_loop(
+                    srt_file, file, start_time, end_time, write, keep_unfinished
+                )
+            if coverage is not None:
+                write(
+                    f"Partial subtitle is only {coverage:.0%} transcribed; "
+                    "trying a smaller model for a more complete pass"
+                )
+                write(kept)
 
         # If not forcing device and original settings fail, try smaller models
         if not force_device:
@@ -2151,6 +2737,10 @@ def process_create(
                     diarization_params=diarization_params,
                     temperature=temperature,
                     merge_lines=merge_lines,
+                    keep_labels=keep_labels,
+                    sound_events=sound_events,
+                    audio_analysis=audio_analysis,
+                    gpu_layers=gpu_layers,
                     start_time=start_time,
                     end_time=end_time,
                     start_force=start_force,
@@ -2193,6 +2783,10 @@ def process_create(
                     diarization_params=diarization_params,
                     temperature=temperature,
                     merge_lines=merge_lines,
+                    keep_labels=keep_labels,
+                    sound_events=sound_events,
+                    audio_analysis=audio_analysis,
+                    gpu_layers=gpu_layers,
                     start_time=start_time,
                     end_time=end_time,
                     start_force=start_force,
@@ -2227,6 +2821,10 @@ def process_create(
                     diarization_params=diarization_params,
                     temperature=temperature,
                     merge_lines=merge_lines,
+                    keep_labels=keep_labels,
+                    sound_events=sound_events,
+                    audio_analysis=audio_analysis,
+                    gpu_layers=gpu_layers,
                     start_time=start_time,
                     end_time=end_time,
                     start_force=start_force,
@@ -2261,6 +2859,10 @@ def _two_pass_transcribe(
     diarization_params: Optional[Dict[str, Any]] = None,
     temperature: float = 0,
     merge_lines: bool = False,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
+    gpu_layers: Optional[int] = None,
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     mpv_ipc_reload: Optional[Callable] = None,
@@ -2301,6 +2903,10 @@ def _two_pass_transcribe(
         diarization_params=diarization_params,
         temperature=temperature,
         merge_lines=merge_lines,
+        keep_labels=keep_labels,
+        sound_events=sound_events,
+        audio_analysis=audio_analysis,
+        gpu_layers=gpu_layers,
         start_time=start_time,
         end_time=end_time,
         mpv_ipc_reload=mpv_ipc_reload,
@@ -2333,6 +2939,10 @@ def _two_pass_transcribe(
         diarization_params=diarization_params,
         temperature=temperature,
         merge_lines=merge_lines,
+        keep_labels=keep_labels,
+        sound_events=sound_events,
+        audio_analysis=audio_analysis,
+        gpu_layers=gpu_layers,
         start_time=None,  # Start from beginning
         end_time=start_time,  # End at start_time
         mpv_ipc_reload=mpv_ipc_reload,
@@ -2372,6 +2982,10 @@ def _transcribe_single_pass(
     diarization_params: Optional[Dict[str, Any]] = None,
     temperature: float = 0,
     merge_lines: bool = False,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
+    gpu_layers: Optional[int] = None,
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     mpv_ipc_reload: Optional[Callable] = None,
@@ -2621,6 +3235,10 @@ def _two_pass_transcribe_adapter(
     start_offset_seconds: float = 0.0,
     temperature: float = 0.0,
     merge_lines: bool = False,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
+    gpu_layers: Optional[int] = None,
     vad_filter: bool = False,
     vad_params: Optional[Dict[str, Any]] = None,
     mpv_ipc_reload: Optional[Callable] = None,
@@ -2665,6 +3283,10 @@ def _two_pass_transcribe_adapter(
         start_offset_seconds=start_offset_seconds,
         temperature=temperature,
         merge_lines=merge_lines,
+        keep_labels=keep_labels,
+        sound_events=sound_events,
+        audio_analysis=audio_analysis,
+        gpu_layers=gpu_layers,
         vad_filter=vad_filter,
         vad_params=vad_params,
         mpv_ipc_reload=mpv_ipc_reload,
@@ -2747,6 +3369,10 @@ def _transcribe_single_pass_adapter(
     start_offset_seconds: float = 0.0,
     temperature: float = 0.0,
     merge_lines: bool = False,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
+    gpu_layers: Optional[int] = None,
     vad_filter: bool = False,
     vad_params: Optional[Dict[str, Any]] = None,
     mpv_ipc_reload: Optional[Callable] = None,
@@ -2901,6 +3527,10 @@ def try_transcribe(
     diarization_params: Optional[Dict[str, Any]] = None,
     temperature: float = 0,
     merge_lines: bool = False,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
+    gpu_layers: Optional[int] = None,
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     start_force: bool = False,
@@ -2914,6 +3544,7 @@ def try_transcribe(
     show_segments: bool = False,
     source_info: Optional[Dict[str, Any]] = None,
     _loop_retry_count: int = 0,
+    _loop_spots: Optional[List[float]] = None,
     keep_unfinished: bool = False,
 ) -> bool:
     """Try transcription with given parameters, supporting resume.
@@ -2958,6 +3589,10 @@ def try_transcribe(
                     diarization_params=diarization_params,
                     temperature=temperature,
                     merge_lines=merge_lines,
+                    keep_labels=keep_labels,
+                    sound_events=sound_events,
+                    audio_analysis=audio_analysis,
+                    gpu_layers=gpu_layers,
                     start_time=start_time,
                     end_time=end_time,
                     mpv_ipc_reload=mpv_ipc_reload,
@@ -3104,6 +3739,7 @@ def try_transcribe(
                     write(mismatch)
                     can_resume = False
                     _clear_loop_skip(unfinished_srt)
+                    _clear_skipped_zones(unfinished_srt)
             except Exception as e:
                 write(f"⚠️  Could not read metadata: {e}")
 
@@ -3196,7 +3832,12 @@ def try_transcribe(
                         )
                         expected = _audio_window_duration(file, start_time, end_time)
                         report = verify_srt_file(
-                            unfinished_srt, expected_duration=expected, write=write
+                            unfinished_srt,
+                            expected_duration=expected,
+                            write=write,
+                            skipped_zones=_zones_for(unfinished_srt),
+                            start_time=start_time,
+                            end_time=end_time,
                         )
                         if not report["ok"]:
                             write(
@@ -3228,8 +3869,29 @@ def try_transcribe(
                     f.write("")
         else:
             # Can't resume due to settings change - start fresh
+            _clear_music_zones(unfinished_srt)
             with open(unfinished_srt, "w", encoding="utf-8") as f:
                 f.write("")
+
+        # --- MUSIC / NON-SPEECH ZONES ---
+        # Recorded once per file, before cues exist, and re-recorded after a
+        # fresh start. The spans are relative to the file itself, so a trimmed
+        # window shifts them by its offset before they are persisted.
+        # Gated by the same --sound-events switch as the cue writer: both are
+        # the CNN stage, and a user who does not want one should not pay for
+        # the other's pass over the audio either.
+        if audio_analysis and not _read_music_zones(unfinished_srt):
+            music_zones = _detect_music_zones(file, unfinished_srt, write)
+            if music_zones:
+                shifted = [
+                    {
+                        "start": max(0.0, z["start"] - start_offset_seconds),
+                        "end": max(0.0, z["end"] - start_offset_seconds),
+                    }
+                    for z in music_zones
+                ]
+                _record_music_zones(unfinished_srt, shifted)
+        # --- END MUSIC ZONES ---
         # --- END RESUME LOGIC ---
 
         # Create helper files for the final SRT file (not unfinished)
@@ -3307,6 +3969,7 @@ vad_filter = {str(vad_filter).capitalize()}
 vad_params = {vad_params if vad_filter and vad_params else "None"}
 temperature = {temperature}
 merge_lines = {str(merge_lines).capitalize()}
+keep_labels = {str(keep_labels).capitalize()}
 mpv_ipc_reload = {mpv_ipc_reload if mpv_ipc_reload else "None"}
 start_offset_seconds = {start_offset_seconds}
 keep_unfinished = {keep_unfinished}
@@ -3691,13 +4354,53 @@ finally:
                 _trim_srt_to_timestamp(unfinished_srt, loop_timestamp)
                 skip_to = max(loop_timestamp, loop_end) + _LOOP_SKIP_MARGIN_SECONDS
                 _write_loop_skip(unfinished_srt, skip_to)
+                _record_skipped_zone(unfinished_srt, loop_timestamp, skip_to)
                 write(
                     f"Skipping {skip_to - loop_timestamp:.1f}s of repeated audio "
                     f"on the next pass"
                 )
 
-            if _loop_retry_count < 2:
-                write(f"Retrying transcription (attempt {_loop_retry_count + 1}/2)...")
+            if _same_spot(_loop_spots, loop_timestamp):
+                if (
+                    exceptions
+                    := sum(
+                        1
+                        for s in (_loop_spots or [])
+                        if abs(s - loop_timestamp) <= _LOOP_SPOT_TOLERANCE_SECONDS
+                    )
+                ) >= _MAX_LOOP_ATTEMPTS_PER_SPOT:
+                    write(
+                        f"Same loop at {loop_timestamp:.1f}s after "
+                        f"{exceptions} attempts — giving up on this audio, "
+                        "keeping the cues before it"
+                    )
+                    return _finalize_after_loop(
+                        unfinished_srt,
+                        srt_file,
+                        file,
+                        start_time,
+                        end_time,
+                        write,
+                        keep_unfinished,
+                    )
+                retries_left = _MAX_LOOP_ATTEMPTS_PER_SPOT - exceptions
+                write(
+                    f"Retrying transcription (attempt {exceptions + 1}/"
+                    f"{_MAX_LOOP_ATTEMPTS_PER_SPOT} for this spot)..."
+                )
+            else:
+                # A genuinely different loop: this hot spot has never been
+                # retried, so it gets its own fresh budget even though other
+                # spots already spent theirs.
+                retries_left = _MAX_LOOP_ATTEMPTS_PER_SPOT
+                spots_here = len(_loop_spots or [])
+                write(
+                    f"Loop at a new spot {loop_timestamp:.1f}s "
+                    f"(spots tried so far: {spots_here}) — "
+                    f"retrying (attempt 1/{_MAX_LOOP_ATTEMPTS_PER_SPOT})..."
+                )
+
+            if retries_left > 0:
                 # Keywords: positionally, media_source and mpv_ipc_reload were
                 # landing in min_speakers/max_speakers, so the retry lost both.
                 return try_transcribe(
@@ -3716,6 +4419,10 @@ finally:
                     diarization_params=diarization_params,
                     temperature=temperature,
                     merge_lines=merge_lines,
+                    keep_labels=keep_labels,
+                    sound_events=sound_events,
+                    audio_analysis=audio_analysis,
+                    gpu_layers=gpu_layers,
                     start_time=start_time,
                     end_time=end_time,
                     start_force=start_force,
@@ -3728,35 +4435,18 @@ finally:
                     mpv_ipc_reload=mpv_ipc_reload,
                     show_segments=show_segments,
                     source_info=source_info,
-                    _loop_retry_count=_loop_retry_count + 1,
+                    _loop_spots=(_loop_spots or []) + [loop_timestamp],
                     keep_unfinished=keep_unfinished,
                 )
-            else:
-                write("Max loop retries reached, keeping partial SRT")
-                if (
-                    os.path.exists(unfinished_srt)
-                    and os.path.getsize(unfinished_srt) > 10
-                ):
-                    expected = _audio_window_duration(file, start_time, end_time)
-                    report = verify_srt_file(
-                        unfinished_srt, expected_duration=expected, write=write
-                    )
-                    if not report["ok"] and not keep_unfinished:
-                        write(
-                            "Verification failed — not marking "
-                            "transcription as complete"
-                        )
-                        return False
-                    if keep_unfinished:
-                        return True
-                    if os.path.islink(srt_file):
-                        os.remove(srt_file)
-                    if os.path.exists(srt_file):
-                        os.remove(srt_file)
-                    os.rename(unfinished_srt, srt_file)
-                    make_files(srt_file)
-                    return True
-                return False
+            return _finalize_after_loop(
+                unfinished_srt,
+                srt_file,
+                file,
+                start_time,
+                end_time,
+                write,
+                keep_unfinished,
+            )
 
         if (
             exit_code == 0
@@ -3771,7 +4461,12 @@ finally:
                 unfinished_srt if os.path.exists(unfinished_srt) else srt_file
             )
             report = verify_srt_file(
-                content_path, expected_duration=expected, write=write
+                content_path,
+                expected_duration=expected,
+                write=write,
+                skipped_zones=_zones_for(unfinished_srt),
+                start_time=start_time,
+                end_time=end_time,
             )
             if not report["ok"]:
                 write("Verification failed — not marking transcription as complete")

@@ -265,13 +265,78 @@ def merge_regions(regions: List[Region], gap: float = 0.01) -> List[Region]:
     ordered = sorted((float(a), float(b)) for a, b in regions if float(b) > float(a))
     if not ordered:
         return []
-    merged = [ordered[0]]
+    merged = [list(ordered[0])]
     for start, end in ordered[1:]:
         if start <= merged[-1][1] + gap:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            merged[-1][1] = max(merged[-1][1], end)
         else:
-            merged.append((start, end))
-    return merged
+            merged.append([start, end])
+    return [(a, b) for a, b in merged]
+
+
+def invert_regions(
+    regions: List[Region], duration: float, min_seconds: float = 0.0
+) -> List[Region]:
+    """The complement of `regions` within `[0, duration]`.
+
+    Returns the stretches the detectors did *not* call speech — music beds,
+    silence, noise. Sorted and coalesced, same shape as the input.
+    """
+    if duration <= 0:
+        return []
+    holes: List[Region] = []
+    cursor = 0.0
+    for start, end in merge_regions(regions):
+        if start > cursor:
+            holes.append((cursor, start))
+        cursor = max(cursor, end)
+    if cursor < duration:
+        holes.append((cursor, duration))
+    return [
+        (float(s), float(e))
+        for s, e in merge_regions(holes)
+        if e - s >= max(0.0, min_seconds)
+    ]
+
+
+def music_regions(
+    audio_path: str,
+    min_seconds: float = 3.0,
+    threshold: float = 0.55,
+    write: Callable = print,
+    **params: dict,
+) -> List[Region]:
+    """Stretches of audio the speech detector did not call speech.
+
+    Music beds, silence and broadband noise all lack at least one of the
+    speech cues, so they land here. A hole inside one of these regions is
+    "nothing to transcribe", not "speech the pipeline lost" — which is what
+    lets the subtitle verifier tell an instrumental from a dropped syllable.
+
+    The threshold is deliberately *higher* than `spectral_regions`' default:
+    measured on a broadband chord bed, speech scores 0.86 and the music 0.41,
+    so the 0.35 default calls whole instrumental passages speech. 0.55 sits
+    between them. The trade-off is that quiet speech can fall below it and be
+    counted as music — the safe direction, since it only *shrinks* the span
+    the verifier excuses, never grows one.
+
+    `min_seconds` drops the sub-threshold slivers between cues; they are
+    ordinary transitions, not instrumental passages.
+    """
+    samples = decode_pcm(audio_path)
+    if samples is None:
+        write(f"Could not decode audio for music detection: {audio_path}")
+        return []
+    duration = samples.size / SAMPLE_RATE
+    params.setdefault("threshold", threshold)
+    speech = spectral_regions(samples, write=write, **params)
+    music = invert_regions(speech, duration, min_seconds)
+    covered = sum(b - a for a, b in music)
+    write(
+        f"music/non-speech detection: {len(music)} region(s), "
+        f"{covered:.1f}s of {duration:.1f}s ({covered / duration * 100:.0f}%)"
+    )
+    return music
 
 
 def detect(

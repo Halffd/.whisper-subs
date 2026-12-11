@@ -555,18 +555,43 @@ class WhisperSubs:
                 info = ydl.extract_info(url, download=False)
 
             if not info:
-                return "unknown_title", "unknown_channel"
+                self.log(
+                    f"Warning: yt-dlp returned no metadata for {url[:80]}; "
+                    "using the URL as the directory name"
+                )
+                return (
+                    os.path.basename(url),
+                    f"channel_"
+                    f"{self.clean_filename(os.path.basename(url))[:60]}",
+                )
 
             # Keep the full dict so the subtitle metadata does not have to
             # fetch the same page again.
             self.source_info_cache[url] = dict(info)
 
             title = info.get("title", "unknown_title")
-            channel = info.get("channel") or info.get("uploader") or "unknown_channel"
-            return title, channel
+            channel = info.get("channel") or info.get("uploader") or "unknown_title"
+            if channel and channel != "unknown_title":
+                return title, channel
+            # yt-dlp answered but carried no channel field. Retrying the
+            # whole download will not fix that, so surface it rather than
+            # silently routing the subtitle into an "unknown_channel"
+            # directory that collects thousands of unrelated videos.
+            self.log(
+                f"Warning: no channel in yt-dlp metadata for {url[:80]}; "
+                "using the video title as the directory name"
+            )
+            return title, f"channel_{self.clean_filename(title)[:60]}"
 
-        except Exception:
-            return os.path.basename(url), "unknown_channel"
+        except Exception as e:
+            # Same reasoning: a metadata probe that fails (YouTube's bot
+            # check, a dead link) must not look like a channel named
+            # "unknown_channel" -- that directory becomes a dumping ground.
+            self.log(
+                f"Warning: could not fetch video info for {url[:80]} "
+                f"({type(e).__name__}); using the URL as the directory name"
+            )
+            return os.path.basename(url), f"channel_{self.clean_filename(os.path.basename(url))[:60]}"
 
     def get_video_info_cached(self, url):
         """Get video info with caching to avoid re-fetching the same URL."""

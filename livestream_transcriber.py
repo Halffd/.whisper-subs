@@ -55,6 +55,10 @@ class LiveStreamTranscriber:
         self.on_srt_created = on_srt_created
         self.mpv_auto = mpv_auto
         self.mpv_socket = mpv_socket
+        # The URL the stream came from. mpv plays this, not the temp m4a: the
+        # audio file is still being appended to by the downloader, so handing
+        # its path to the player opens a partial file and never grows.
+        self.source_url = None
         self.show_segments = show_segments
         # Cookie options for the downloader. YouTube now rejects
         # unauthenticated live pulls ("Sign in to confirm you're not a bot"),
@@ -148,7 +152,7 @@ class LiveStreamTranscriber:
                 on_srt_created=self.on_srt_created,
                 mpv_auto=self.mpv_auto,
                 mpv_socket=self.mpv_socket,
-                media_source=audio_file,
+                media_source=self.source_url or audio_file,
                 show_segments=True,
                 keep_unfinished=True,
                 vad_filter=self.vad_filter,
@@ -194,7 +198,7 @@ class LiveStreamTranscriber:
                         on_srt_created=self.on_srt_created,
                         mpv_auto=False,  # mpv already launched on first segment
                         mpv_socket=self.mpv_socket,
-                        media_source=audio_file,
+                        media_source=self.source_url or audio_file,
                         show_segments=True,
                         keep_unfinished=True,
                         vad_filter=self.vad_filter,
@@ -218,6 +222,7 @@ class LiveStreamTranscriber:
             raise ValueError("URL is required")
 
         self.is_running = True
+        self.source_url = url
         self.temp_dir = tempfile.mkdtemp(prefix="whisper_live_")
 
         try:
@@ -405,13 +410,25 @@ class LiveStreamTranscriber:
                 info.get("channel")
                 or info.get("uploader")
                 or info.get("uploader_id")
-                or "unknown_channel"
+                or ""
             )
             title = info.get("title") or fallback_title
-            return channel, title
+            if channel:
+                return channel, title
+            self.log(
+                "Warning: no channel in stream metadata; using the title "
+                "as the directory name"
+            )
+            return f"channel_{self._clean_filename(title)[:60]}", title
         except Exception as e:
-            self.log(f"Could not resolve channel/title ({type(e).__name__}); using URL")
-            return "unknown_channel", fallback_title
+            self.log(
+                f"Could not resolve channel/title ({type(e).__name__}); "
+                "using the URL as the directory name"
+            )
+            return (
+                f"channel_{self._clean_filename(fallback_title)[:60]}",
+                fallback_title,
+            )
 
     def _clean_filename(self, filename):
         """Clean filename of invalid characters and emojis."""

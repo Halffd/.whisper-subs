@@ -22,6 +22,7 @@ import yt_dlp
 import hashlib
 import vad
 import app_meta
+import model_resolve
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qs, urlparse
@@ -2662,6 +2663,382 @@ def read_source_urls_from_sidecars(directory: str) -> Dict[str, str]:
     return mapping
 
 
+def prompt_for_model(timeout: int = 15) -> Optional[str]:
+    """Ask which model to use, giving up after `timeout` seconds.
+
+    The fast path is meant to be a bare `wsub FILE`, so a user who says
+    nothing must still get a sensible run. Timeout returns None, and the
+    caller then picks the largest model the GPU can hold (or the local
+    default on CPU). A piped stdin -- an unattended run -- reads EOF
+    immediately, same outcome.
+    """
+    try:
+        import model as _model
+
+        catalog = _model.ALL_MODEL_NAMES
+    except Exception:
+        catalog = []
+    print(
+        f"Model not specified. Pick one in {timeout}s "
+        "(blank or timeout = best available)."
+    )
+
+    def _deadline() -> Optional[str]:
+        line = sys.stdin.readline().strip()
+        return line or None
+
+    answer: Optional[str] = None
+    if timeout <= 0:
+        answer = _deadline()
+    else:
+        feedback: List[Optional[str]] = []
+
+        def _read() -> None:
+            feedback.append(_deadline())
+
+        thread = threading.Thread(target=_read, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        if feedback:
+            answer = feedback[0]
+        else:
+            # Keep the input line from being read by whatever runs next.
+            print("No model chosen; using the best available.")
+    if not answer:
+        return None
+    resolved, candidates = model_resolve.resolve_model(answer, catalog)
+    if resolved:
+        return resolved
+    print(f"'{answer}' did not match a model; using the best available.")
+    return None
+
+
+def open_player(args) -> bool:
+    """Whether to open the player for this run.
+
+    The fast path opens it: someone running a bare `wsub FILE` is watching a
+    video, not batch-processing a directory. Anything that looks like a
+    batch or a library query does not, so the flag stays an opt-out there
+    rather than forcing --no-player on every scripted run.
+
+    Explicit choices always win, in both directions.
+    """
+    explicit = getattr(args, "open_player", None)
+    if explicit is not None:
+        return explicit
+    if args.mpv or args.run or args.play:
+        return True
+    # An explicit source flag or a process file is a batch: leave it off.
+    if args.url_source or args.file_source or args.dir_source or args.process_file:
+        return False
+    return bool(args.source or args.model)
+
+
+def largest_compatible_model(device: str = "cpu") -> str:
+    """The most accurate model this machine can run.
+
+    GPU: the chooser's VRAM-aware pick, which exists precisely to avoid a
+    CUDA OOM on the largest model. CPU: the largest local model, since every
+    one of them runs (slowly) and a smaller pick would silently trade away
+    accuracy the user asked for by naming nothing.
+
+    Both fall back to the local list when the probe fails, because a model
+    is always required and a missing GPU is not a reason to refuse.
+    """
+    try:
+        import model as _model
+
+        local = list(_model.MODEL_NAMES)
+    except Exception:
+        local = ["large-v3"]
+
+    if device == "cuda":
+        try:
+            from whisper_model_chooser import WhisperModelChooser
+
+            best = WhisperModelChooser().choose_best_model(prefer_quality=True)
+            if best:
+                return best["model"]
+        except Exception:
+            pass
+    for preferred in ("large-v3", "large-v2", "large", "medium"):
+        if preferred in local:
+            return preferred
+    return local[-1] if local else "large-v3"
+
+
+_DISCOVERY_FLAGS = (
+    "history",
+    "list_history",
+    "exists",
+    "location",
+    "jobs",
+    "watched",
+    "unwatched",
+    "untranscribed",
+    "channel_watched_progress",
+    "channel_transcribed_progress",
+)
+
+
+def _wants_discovery(args) -> bool:
+    """True when any library-browsing flag was passed.
+
+    These all answer questions about what already exists, so they are
+    handled before any source or model is resolved -- `wsub --jobs` with no
+    positional must not fall through to the clipboard prompt.
+    """
+    return any(
+        getattr(args, name, None) not in (None, False) for name in _DISCOVERY_FLAGS
+    )
+
+
+def _parse_when(text: str) -> Optional[datetime.datetime]:
+    """Parse a date the way a person writes one.
+
+    Accepts a full date, a year-month, a 'N days ago' relative phrase, and
+    bare words like 'yesterday'. Returns None for anything unrecognised, so
+    the caller can say so rather than silently dropping the filter.
+    """
+    text = (text or "").strip().lower()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%Y-%m", "%Y"):
+        try:
+            return datetime.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    match = re.match(r"^(\d+)\s*(day|week|month|year)s?\s+ago$", text)
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2)
+        days = {"day": 1, "week": 7, "month": 30, "year": 365}[unit] * amount
+        return datetime.datetime.now() - datetime.timedelta(days=days)
+    if text in ("yesterday", "today"):
+        return datetime.datetime.now() - datetime.timedelta(
+            days=1 if text == "yesterday" else 0
+        )
+    return None
+
+
+def _apply_browse_filters(items: List[dict], args) -> List[dict]:
+    """Filter and order library items by the browse flags.
+
+    Items carry {'source', 'title', 'channel', 'date', 'views', ...}; a key
+    the flag needs but the item lacks simply never matches, so a history
+    line and a job entry can be ordered by the same call.
+    """
+    needle = (getattr(args, "filter", None) or "").strip().lower()
+    if needle:
+        items = [
+            item
+            for item in items
+            if needle
+            in " ".join(
+                str(item.get(key, "")) for key in ("source", "title", "channel")
+            ).lower()
+        ]
+
+    after = _parse_when(getattr(args, "after", "") or "")
+    before = _parse_when(getattr(args, "before", "") or "")
+    if after:
+        items = [i for i in items if (i.get("_when") or datetime.datetime.min) >= after]
+    if before:
+        items = [i for i in items if (i.get("_when") or datetime.datetime.min) <= before]
+
+    popular = getattr(args, "popular", False)
+    oldest = getattr(args, "oldest", False)
+    if popular:
+        items.sort(key=lambda i: i.get("views") or 0, reverse=True)
+    elif getattr(args, "sort", None) == "views":
+        items.sort(key=lambda i: i.get("views") or 0, reverse=True)
+    elif getattr(args, "sort", None) == "alpha":
+        items.sort(key=lambda i: str(i.get("title") or i.get("source", "")).lower())
+    elif getattr(args, "sort", None) == "duration":
+        items.sort(key=lambda i: i.get("duration") or 0, reverse=True)
+    elif oldest:
+        items.sort(key=lambda i: i.get("_when") or datetime.datetime.min)
+    else:
+        # Newest first is the default: a recent run is the one being asked
+        # about far more often than an old one.
+        items.sort(
+            key=lambda i: i.get("_when") or datetime.datetime.min, reverse=True
+        )
+    return items
+
+
+def _items_from_history() -> List[dict]:
+    """One item per subtitle on disk: source URL, channel dir, mtime.
+
+    The subtitle directory is the record of what was transcribed -- the
+    history file is a cache of "did we already do this", not a catalogue, so
+    it cannot answer --location or --channel-*-progress on its own.
+    """
+    items: List[dict] = []
+    for directory in sorted(os.listdir(OUTPUT_DIR)):
+        path = os.path.join(OUTPUT_DIR, directory)
+        if not os.path.isdir(path):
+            continue
+        for name in sorted(os.listdir(path)):
+            if not name.endswith(".srt") or ".unfinished" in name:
+                continue
+            srt = os.path.join(path, name)
+            sidecar = os.path.join(path, name[: -len(".srt")] + ".htm")
+            source = ""
+            try:
+                with open(sidecar, "r", encoding="utf-8", errors="replace") as handle:
+                    match = re.search(
+                        r"URL\s*=\s*['\"]([^'\"]+)['\"]", handle.read(4096)
+                    )
+                    if match:
+                        source = match.group(1)
+            except OSError:
+                pass
+            metadata = {}
+            meta_path = os.path.join(path, name[: -len(".srt")] + ".metadata.json")
+            try:
+                with open(meta_path, "r", encoding="utf-8") as handle:
+                    metadata = json.load(handle)
+            except (OSError, ValueError):
+                pass
+            try:
+                modified = datetime.datetime.fromtimestamp(os.path.getmtime(srt))
+            except OSError:
+                modified = datetime.datetime.min
+            items.append(
+                {
+                    "source": source,
+                    "title": name[: -len(".srt")],
+                    "channel": directory,
+                    "path": srt,
+                    "_when": modified,
+                    "views": metadata.get("views"),
+                    "duration": metadata.get("duration_seconds"),
+                }
+            )
+    return items
+
+
+def run_discovery(args) -> int:
+    """Answer the library-browsing flags. Returns the process exit code."""
+    if getattr(args, "exists", None):
+        return _run_exists(args.exists, items=_items_from_history())
+
+    items = _items_from_history()
+    jobs = get_jobs()
+    jobs_items = [
+        {
+            "source": job.get("source", ""),
+            "title": job.get("source", "")[:60],
+            "channel": job.get("model", ""),
+            "path": "",
+            "_when": datetime.datetime.fromisoformat(job["date"]),
+            "id": job["id"],
+            "status": job["status"],
+        }
+        for job in jobs
+        if job.get("date")
+    ]
+
+    if getattr(args, "jobs", False):
+        jobs_items = _apply_browse_filters(jobs_items, args)
+        for item in jobs_items:
+            print(
+                f"{item['id']:<4} {item['_when']:%Y-%m-%d %H:%M}  "
+                f"{item['status']:<10} {item['source'][:60]}"
+            )
+        if not jobs_items:
+            print("No jobs match.")
+        return 0
+
+    if getattr(args, "untranscribed", False) or getattr(args, "unwatched", False):
+        known = {item["source"] for item in items if item["source"]}
+        pending = [
+            job
+            for job in jobs_items
+            if job["source"] and job["source"] not in known
+        ]
+        pending = _apply_browse_filters(pending, args)
+        for job in pending:
+            print(f"{job['status']:<10} {job['source'][:70]}")
+        if not pending:
+            print("Nothing pending.")
+        return 0
+
+    if getattr(args, "watched", False):
+        items = [item for item in items if item["source"]]
+
+    if getattr(args, "channel_watched_progress", None) is not None or getattr(
+        args, "channel_transcribed_progress", None
+    ) is not None:
+        # "Watched" counts the sources already seen in jobs; a job records
+        # the source and the model, not the channel, so the channel comes
+        # from the subtitle each source produced -- and a source with no
+        # subtitle is grouped by its own host instead of being dropped.
+        transcribed: dict = {}
+        source_to_channel = {
+            item["source"]: item["channel"] for item in items if item["source"]
+        }
+        for item in items:
+            transcribed[item["channel"]] = transcribed.get(item["channel"], 0) + 1
+        watched: dict = {}
+        seen = set()
+        for job in jobs:
+            source = job.get("source", "")
+            if not source or source in seen:
+                continue
+            seen.add(source)
+            channel = source_to_channel.get(source)
+            if not channel:
+                channel = (
+                    "www.youtube.com"
+                    if "youtube" in source or "youtu.be" in source
+                    else source.rsplit("/", 1)[0][:32] or "unknown"
+                )
+            watched[channel] = watched.get(channel, 0) + 1
+        for channel in sorted(set(watched) | set(transcribed)):
+            print(
+                f"{channel:<32} watched {watched.get(channel, 0):>4}   "
+                f"transcribed {transcribed.get(channel, 0):>4}"
+            )
+        return 0
+
+    items = _apply_browse_filters(items, args)
+
+    if getattr(args, "location", False):
+        for item in items:
+            print(item["path"])
+        return 0
+
+    if getattr(args, "list_history", False):
+        limit = 0
+    else:
+        limit = getattr(args, "history", None) or 50
+    for item in items if not limit else items[:limit]:
+        print(f"{item['_when']:%Y-%m-%d}  {item['channel']:<28} {item['title'][:60]}")
+    if not items:
+        print("No transcriptions found.")
+    return 0
+
+
+def _run_exists(targets: List[str], items: List[dict]) -> int:
+    """Report whether each target was already transcribed."""
+    by_source = {item["source"]: item for item in items if item["source"]}
+    by_stem = {item["title"]: item for item in items}
+    missing = 0
+    for target in targets:
+        item = by_source.get(target)
+        if item is None:
+            stem = os.path.splitext(os.path.basename(target))[0]
+            item = by_stem.get(stem)
+        if item is None:
+            missing += 1
+            print(f"MISSING  {target}")
+        else:
+            print(f"FOUND    {target}  ->  {item['path']}")
+    return 1 if missing else 0
+
+
 def run_channel_repair(args) -> int:
     """Repair subtitles stuck in a guessed directory. Returns exit code."""
     import repair_channels
@@ -2745,12 +3122,24 @@ Examples:
     model_group.add_argument(
         "model",
         nargs="?",
-        help="Whisper model name/index (e.g., 'tiny', 'base', 'small', 'medium', 'large', 'large-v2', 'large-v3')",
+        help="Whisper model name/index/fuzzy ('tiny', 'lv3', 'medium en'). "
+        "Optional on the fast path: omitted means ask (15s) then pick the "
+        "largest model that fits.",
     )
     model_group.add_argument(
         "source",
         nargs="?",
-        help="URL, local file/directory path, or multiple paths/URLs separated by newlines.",
+        help="URL, local file/directory path, or multiple paths/URLs separated by newlines. "
+        "Fast path accepts it in either position: 'wsub FILE MODEL' and "
+        "'wsub MODEL FILE' both work.",
+    )
+    model_group.add_argument(
+        "--player",
+        dest="open_player",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Open the player while transcribing. Default on for the fast "
+        "path (a bare file or URL); --no-player turns it off.",
     )
 
     # Source type arguments (explicit source specification)
@@ -2778,6 +3167,112 @@ Examples:
     action_group = parser.add_argument_group("Actions")
     action_group.add_argument(
         "-l", "--list", action="store_true", help="List all jobs and exit."
+    )
+    # --- discovery / library browsing -------------------------------------
+    discovery_group = parser.add_argument_group(
+        "Library discovery",
+        "Browse what has been transcribed without starting a job.",
+    )
+    discovery_group.add_argument(
+        "--history",
+        type=int,
+        nargs="?",
+        const=50,
+        default=None,
+        metavar="N",
+        help="Show the N most recent transcriptions (default 50). 0 shows all.",
+    )
+    discovery_group.add_argument(
+        "--list-history",
+        action="store_true",
+        help="Alias of --history showing everything.",
+    )
+    discovery_group.add_argument(
+        "--exists",
+        nargs="+",
+        metavar="FILE",
+        help="Report whether each file/URL was already transcribed and where.",
+    )
+    discovery_group.add_argument(
+        "--location",
+        action="store_true",
+        help="Print the subtitle directory each transcribed source lives in.",
+    )
+    discovery_group.add_argument(
+        "--jobs",
+        action="store_true",
+        help="List pending jobs and their status.",
+    )
+    discovery_group.add_argument(
+        "--watched",
+        action="store_true",
+        help="List sources already watched (per jobs/history).",
+    )
+    discovery_group.add_argument(
+        "--unwatched",
+        action="store_true",
+        help="List sources not yet watched.",
+    )
+    discovery_group.add_argument(
+        "--untranscribed",
+        action="store_true",
+        help="List watched sources that have no subtitle yet.",
+    )
+    discovery_group.add_argument(
+        "--channel-watched-progress",
+        nargs="?",
+        const=True,
+        metavar="CHANNEL",
+        help="Per-channel progress: watched vs transcribed counts.",
+    )
+    discovery_group.add_argument(
+        "--channel-transcribed-progress",
+        nargs="?",
+        const=True,
+        metavar="CHANNEL",
+        help="Per-channel transcribed count and coverage.",
+    )
+    # --- filtering, sorting, dates -----------------------------------------
+    browse_group = parser.add_argument_group(
+        "Browse filters",
+        "Narrow and order any listing flag. Date formats: YYYY-MM-DD, "
+        "YYYY-MM, or 'N days ago'.",
+    )
+    browse_group.add_argument(
+        "--after",
+        metavar="DATE",
+        help="Only items on or after this date.",
+    )
+    browse_group.add_argument(
+        "--before",
+        metavar="DATE",
+        help="Only items on or before this date.",
+    )
+    browse_group.add_argument(
+        "--oldest",
+        action="store_true",
+        help="Order oldest first (listing flags default to newest first).",
+    )
+    browse_group.add_argument(
+        "--newest",
+        action="store_true",
+        help="Order newest first (the default).",
+    )
+    browse_group.add_argument(
+        "--popular",
+        action="store_true",
+        help="Order by view count, highest first.",
+    )
+    browse_group.add_argument(
+        "--filter",
+        metavar="TEXT",
+        help="Keep only items whose source, title or channel contains TEXT.",
+    )
+    browse_group.add_argument(
+        "--sort",
+        choices=("date", "views", "alpha", "duration"),
+        default=None,
+        help="Sort jobs by field (with --jobs).",
     )
     parser.add_argument(
         "--model-list",
@@ -3234,6 +3729,10 @@ def main():
     if args.list:
         list_jobs()
         return
+
+    if _wants_discovery(args):
+        return run_discovery(args)
+
     if args.model_list:
         import model_catalog
 
@@ -3437,7 +3936,7 @@ def main():
                     start_force=args.start_force,
                     mpv_ipc=args.mpv_ipc,
                     mpv_socket=args.mpv_socket,
-                    mpv_auto=args.mpv,
+                    mpv_auto=open_player(args),
                     cpu_threads=args.cpu_threads,
                     audio_track=args.audio_track,
                     diarize_engine=args.diarize_engine,
@@ -3490,11 +3989,31 @@ def main():
                 parser.error(f"Directory not found: {args.dir_source}")
             job_or_source = args.dir_source
             print(f"Using directory: {job_or_source}")
-        elif args.source:
-            job_or_source = args.source
+        elif args.source or args.model:
+            # Fast path: the two positionals are a source and a model in
+            # either order ("wsub FILE MODEL" and "wsub MODEL FILE" both
+            # work). An explicit --url/--file/--dir above wins, and a
+            # positional that is only a model leaves the source to the
+            # clipboard below.
+            detected_source, detected_model = model_resolve.disambiguate_positionals(
+                args.source, args.model, _get_model().ALL_MODEL_NAMES
+            )
+            job_or_source = detected_source
+            if detected_model:
+                args.model = detected_model
+            print(
+                "Source: "
+                + (job_or_source or "(clipboard)")
+            )
+            if args.model:
+                print(f"Model: {args.model}")
 
         model_to_use = args.model
-        print(f"Model: {model_to_use} {_get_model().getName(model_to_use)}")
+        if not model_to_use:
+            model_to_use = prompt_for_model() or largest_compatible_model(
+                "cuda" if args.gpu else args.device
+            )
+            print(f"Model: {model_to_use}")
         model_to_use = _get_model().getName(model_to_use)
 
         # If no source provided, check clipboard
@@ -3665,7 +4184,7 @@ def main():
             start_force=args.start_force,
             mpv_ipc=args.mpv_ipc,
             mpv_socket=args.mpv_socket,
-            mpv_auto=args.mpv,
+            mpv_auto=open_player(args),
             cpu_threads=args.cpu_threads,
             audio_track=args.audio_track,
             diarize_engine=args.diarize_engine,

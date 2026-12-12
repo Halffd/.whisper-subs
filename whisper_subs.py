@@ -2778,6 +2778,7 @@ _DISCOVERY_FLAGS = (
     "untranscribed",
     "channel_watched_progress",
     "channel_transcribed_progress",
+    "channel_videos",
 )
 
 
@@ -3021,6 +3022,74 @@ def run_discovery(args) -> int:
     return 0
 
 
+def _run_channel_videos(args) -> int:
+    """List a channel's videos, ordered like the site's tabs.
+
+    Accepts a channel name, @handle, /channel/ID, or a full URL, and sorts
+    by --oldest/--newest/--popular with --filter and --after/--before
+    narrowing the list. This is a browse, so it never transcribes.
+    """
+    target = getattr(args, "channel_videos", None)
+    target = "" if target is True else str(target or "")
+    if not target:
+        print("--channel-videos needs a channel name, handle, ID or URL.")
+        return 2
+
+    from api.youtube import fetch_channel_videos, resolve_channel_url, sort_channel_videos
+
+    channel_url = resolve_channel_url(target)
+    if not channel_url:
+        channel_url = target
+    videos = fetch_channel_videos(
+        channel_url, limit=getattr(args, "video_limit", None) or 100
+    )
+    if not videos:
+        print(f"No videos found for {target!r} (as {channel_url}).")
+        return 1
+
+    order = "popular" if args.popular else (
+        "oldest" if args.oldest else "newest"
+    )
+    videos = sort_channel_videos(videos, order)
+
+    needle = (args.filter or "").strip().lower()
+    if needle:
+        videos = [
+            v for v in videos if needle in (v.get("title") or "").lower()
+        ]
+    after = _parse_when(getattr(args, "after", "") or "")
+    before = _parse_when(getattr(args, "before", "") or "")
+    if after:
+        videos = [
+            v
+            for v in videos
+            if (v.get("timestamp") or 0)
+            >= after.timestamp()
+        ]
+    if before:
+        videos = [
+            v
+            for v in videos
+            if (v.get("timestamp") or 0)
+            <= before.timestamp()
+        ]
+
+    print(f"{len(videos)} video(s) from {channel_url} ({order} first)")
+    for video in videos:
+        when = video.get("timestamp")
+        date = (
+            datetime.datetime.fromtimestamp(when).strftime("%Y-%m-%d")
+            if when
+            else "        ?"
+        )
+        views = video.get("views")
+        views_text = f"{views:>10,}" if views is not None else " " * 10
+        title = (video.get("title") or "")[:58]
+        print(f"{date}  {views_text}  {title}")
+        print(f"    {video.get('url', '')}")
+    return 0
+
+
 def _run_exists(targets: List[str], items: List[dict]) -> int:
     """Report whether each target was already transcribed."""
     by_source = {item["source"]: item for item in items if item["source"]}
@@ -3231,6 +3300,21 @@ Examples:
         const=True,
         metavar="CHANNEL",
         help="Per-channel transcribed count and coverage.",
+    )
+    discovery_group.add_argument(
+        "--video-limit",
+        type=int,
+        default=100,
+        metavar="N",
+        help="How many videos --channel-videos lists (default 100).",
+    )
+    discovery_group.add_argument(
+        "--channel-videos",
+        nargs="?",
+        const=True,
+        metavar="CHANNEL",
+        help="List a channel's videos like the site does: oldest/newest, "
+        "popular, filtered. CHANNEL is a name, @handle, /channel/ID or URL.",
     )
     # --- filtering, sorting, dates -----------------------------------------
     browse_group = parser.add_argument_group(
@@ -3731,6 +3815,8 @@ def main():
         return
 
     if _wants_discovery(args):
+        if getattr(args, "channel_videos", None) is not None:
+            return _run_channel_videos(args)
         return run_discovery(args)
 
     if args.model_list:

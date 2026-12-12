@@ -22,6 +22,7 @@ import json
 import os
 import threading
 import time
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -277,6 +278,88 @@ def _fetch_channel_info(channel_url: str) -> Optional[Dict[str, Any]]:
     return info
 
 
+def resolve_channel_url(target: str) -> Optional[str]:
+    """Turn a channel name, handle, ID or URL into a channel page URL.
+
+    The four shapes a user types:
+    - ``https://www.youtube.com/@handle`` / ``/channel/UC...`` — used as-is,
+      with the trailing path stripped so ``.../videos`` still resolves.
+    - ``@handle`` — expanded to the handle URL.
+    - a bare name — searched, and the best-matching channel returned.
+
+    Returns None when nothing resolves, so the caller can say so rather
+    than asking yt-dlp about a string that is not a page.
+    """
+    text = (target or "").strip()
+    if not text:
+        return None
+
+    if "://" in text:
+        parsed = urlparse(text)
+        host = parsed.netloc.lower()
+        if "youtube.com" in host or "youtu.be" in host:
+            return f"https://www.youtube.com{(parsed.path or '').rstrip('/')}"
+        return text
+
+    if text.startswith("/@") or text.startswith("/channel/"):
+        return f"https://www.youtube.com{text.rstrip('/')}"
+
+    if text.startswith("@"):
+        return f"https://www.youtube.com/{text}"
+
+    # A channel ID without the path prefix.
+    if text.startswith("UC") and len(text) == 24:
+        return f"https://www.youtube.com/channel/{text}"
+
+    matches = search_channels(text, limit=8)
+    if matches:
+        return matches[0].get("url")
+    return None
+
+
+def sort_channel_videos(
+    videos: List[Dict[str, Any]], order: str = "newest"
+) -> List[Dict[str, Any]]:
+    """Order a channel's videos the way the YouTube site's tabs do.
+
+    ``oldest``/``newest`` sort by upload timestamp (flat entries carry it),
+    ``popular`` by view count -- the same four modes the Twitch lister in
+    api/search.py exposes, so both backends answer identically.
+
+    Undated videos keep a stable position rather than jumping to either
+    end: yt-dlp omits the timestamp for some upcoming/unlisted entries, and
+    a list that reshuffles between runs is worse than one that is merely
+    incomplete.
+    """
+    items = list(videos or [])
+    if order == "popular":
+        items.sort(key=lambda v: v.get("views") or 0, reverse=True)
+        return items
+    if order == "oldest":
+        items.sort(key=lambda v: v.get("timestamp") is None)
+        items.sort(key=lambda v: v.get("timestamp") or 0)
+        return items
+    items.sort(key=lambda v: v.get("timestamp") is None)
+    items.sort(key=lambda v: v.get("timestamp") or 0, reverse=True)
+    return items
+
+
+def _channel_video_opts() -> Dict[str, Any]:
+    """yt-dlp options for a channel's flat video list.
+
+    ``approximate_date`` is required, not an optimisation: without it the
+    tab extractor reports ``timestamp=None`` for every entry on this
+    channel, and the oldest/newest orderings then have nothing to sort on
+    -- both come back identical. With it each entry carries a timestamp.
+    """
+    opts = _base_opts()
+    opts["extract_flat"] = "in_playlist"
+    opts.setdefault("extractor_args", {}).setdefault("youtubetab", {})[
+        "approximate_date"
+    ] = ["true"]
+    return opts
+
+
 def fetch_channel_videos(
     channel_url: str,
     limit: int = 50,
@@ -302,8 +385,7 @@ def fetch_channel_videos(
     if "youtube.com/channel/" in channel_url or "youtube.com/@" in channel_url:
         fetch_url = channel_url + "/videos"
 
-    opts = _base_opts()
-    opts["extract_flat"] = "in_playlist"
+    opts = _channel_video_opts()
 
     videos: List[Dict[str, Any]] = []
     try:

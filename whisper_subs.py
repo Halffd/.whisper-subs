@@ -24,7 +24,7 @@ import vad
 import app_meta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from typing import Optional, List, Dict, Any, Tuple, Union
 
 # Lazy imports - only import when needed
@@ -238,6 +238,8 @@ class WhisperSubs:
         temperature: Optional[float] = None,
         merge_lines: bool = False,
         keep_labels: bool = False,
+        strict_metadata: bool = False,
+        require_titles: bool = False,
         sound_events: bool = False,
         whisperx_vad: bool = True,
         min_word_confidence: float = 0.4,
@@ -316,6 +318,13 @@ class WhisperSubs:
         self.temperature = temperature
         self.merge_lines = merge_lines
         self.keep_labels = keep_labels
+        # A metadata probe that cannot name the channel is a failure, not a
+        # reason to invent one: that is how one directory collected 14,000
+        # unrelated videos. Both flags demand the same thing; --strict keeps
+        # the general name, --require-titles carries the hint that it also
+        # covers the title.
+        self.strict_metadata = strict_metadata or require_titles
+        self.require_titles = require_titles
         self.sound_events = sound_events
         # WhisperX-specific settings (vad, word confidence, furigana)
         self.whisperx_vad = whisperx_vad
@@ -541,8 +550,19 @@ class WhisperSubs:
                 return path_parts[0]
         return None, ""
 
-    def get_video_info(self, url: str) -> Tuple[str, str]:
-        """Get video title and channel name."""
+    def get_video_info(
+        self, url: str, strict: bool = False
+    ) -> Tuple[str, str]:
+        """Video title and channel name, or ('', '') when `strict`.
+
+        A metadata probe that fails (YouTube's bot check, a dead link) must
+        not silently invent a directory name: that is how one directory
+        collected 14,000 unrelated videos. The fallbacks below group by
+        whatever *is* known -- the URL, the title -- and log the reason, so
+        a recurring failure is visible instead of buried alphabetically.
+        `strict` turns the same failure into (no title, no channel), which
+        the caller reports as an error and refuses to transcribe.
+        """
         # For local files, just return the filename
         if self.is_local_file(url):
             return os.path.basename(url), "local_files"
@@ -555,14 +575,10 @@ class WhisperSubs:
                 info = ydl.extract_info(url, download=False)
 
             if not info:
-                self.log(
-                    f"Warning: yt-dlp returned no metadata for {url[:80]}; "
-                    "using the URL as the directory name"
-                )
-                return (
-                    os.path.basename(url),
-                    f"channel_"
-                    f"{self.clean_filename(os.path.basename(url))[:60]}",
+                return self._fallback_channel(
+                    url,
+                    f"yt-dlp returned no metadata for {url[:80]}",
+                    strict,
                 )
 
             # Keep the full dict so the subtitle metadata does not have to
@@ -573,25 +589,114 @@ class WhisperSubs:
             channel = info.get("channel") or info.get("uploader") or "unknown_title"
             if channel and channel != "unknown_title":
                 return title, channel
-            # yt-dlp answered but carried no channel field. Retrying the
-            # whole download will not fix that, so surface it rather than
-            # silently routing the subtitle into an "unknown_channel"
-            # directory that collects thousands of unrelated videos.
-            self.log(
-                f"Warning: no channel in yt-dlp metadata for {url[:80]}; "
-                "using the video title as the directory name"
+            # yt-dlp answered but carried no channel field.
+            return self._fallback_channel(
+                url,
+                f"no channel in yt-dlp metadata for {url[:80]} "
+                f"(title: {title})",
+                strict,
+                title=title,
             )
-            return title, f"channel_{self.clean_filename(title)[:60]}"
 
         except Exception as e:
             # Same reasoning: a metadata probe that fails (YouTube's bot
             # check, a dead link) must not look like a channel named
             # "unknown_channel" -- that directory becomes a dumping ground.
-            self.log(
-                f"Warning: could not fetch video info for {url[:80]} "
-                f"({type(e).__name__}); using the URL as the directory name"
+            return self._fallback_channel(
+                url,
+                f"could not fetch video info for {url[:80]} ({type(e).__name__})",
+                strict,
             )
-            return os.path.basename(url), f"channel_{self.clean_filename(os.path.basename(url))[:60]}"
+
+    def _fallback_channel(
+        self,
+        url: str,
+        reason: str,
+        strict: bool = False,
+        title: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        """What to name a media file when yt-dlp gave no channel.
+
+        Recovery order, cheapest first:
+
+        1. The ``.htm`` sidecar a previous run already wrote for this URL.
+           It carries the media source, so re-resolving it is a single local
+           read -- no network, no cookies, no folder explosion.
+        2. `strict`: return ('', '') and let the caller refuse.
+
+        Without either, group by the URL basename under a shared
+        ``channel_`` prefix. One directory per URL would be worse than the
+        problem it replaced: an unresolvable batch of 500 videos would
+        create 500 single-video folders.
+        """
+        self.log(f"Warning: {reason}")
+
+        recovered = self._channel_from_sidecar(url)
+        if recovered:
+            self.log(f"Recovered channel '{recovered}' from an existing sidecar")
+            return title or os.path.basename(url), recovered
+
+        if strict:
+            return "", ""
+
+        return (
+            title or os.path.basename(url),
+            f"channel_{self.clean_filename(os.path.basename(url))[:60]}",
+        )
+
+    def _channel_from_sidecar(self, url: str) -> Optional[str]:
+        """Channel name from a subtitle already transcribed for this URL.
+
+        Scans the output directories the tool normally writes to for a
+        sidecar whose meta-refresh is `url`, and returns the directory that
+        subtitle lives in. A rerun over a URL that succeeded before then
+        lands in the same channel directory, which is the whole point.
+        """
+        wanted = self._url_key(url)
+        for base in self._sidecar_roots():
+            for srt_path, found in read_source_urls_from_sidecars(base).items():
+                if self._url_key(found) != wanted:
+                    continue
+                directory = os.path.basename(
+                    os.path.dirname(os.path.abspath(srt_path))
+                )
+                if directory.startswith("channel_") or directory in (
+                    "unknown_channel",
+                    "unknown channel",
+                    "local_files",
+                ):
+                    continue
+                return directory
+        return None
+
+    @staticmethod
+    def _url_key(url: str) -> str:
+        """Identity of a media URL: the video id, not the path.
+
+        ``https://www.youtube.com/watch?v=X`` and
+        ``https://youtu.be/X`` are the same video on every form, while every
+        ``watch`` URL shares the same *path*. Keying on host+path made all of
+        YouTube compare equal, so a sidecar for one video would "recover"
+        another channel entirely.
+        """
+        parsed = urlparse(url or "")
+        query_id = parse_qs(parsed.query).get("v", [None])[0]
+        if query_id:
+            return f"yt:{query_id.lower()}"
+        # youtu.be/<id> puts the id in the path, so it is the id whenever the
+        # host is a short-link host with a single path segment.
+        segment = parsed.path.strip("/").split("/")
+        if "youtu.be" in parsed.netloc.lower() and segment and segment[-1]:
+            return f"yt:{segment[-1].lower()}"
+        return f"{parsed.netloc.rstrip('/')}{parsed.path}".lower().rstrip("/")
+
+    def _sidecar_roots(self) -> List[str]:
+        """Directories that may already hold sidecars for a URL."""
+        roots = [OUTPUT_DIR]
+        alt = os.environ.get("WHISPERSUBS_MODELS_DIR")
+        if alt:
+            roots.append(alt)
+        return [r for r in roots if os.path.isdir(r)]
 
     def get_video_info_cached(self, url):
         """Get video info with caching to avoid re-fetching the same URL."""
@@ -1777,7 +1882,19 @@ class WhisperSubs:
         audio_file, timeday = None, ""
         is_local = self.is_local_file(task_source)
         try:
-            title, self.channel_name = self.get_video_info(task_source)
+            title, self.channel_name = self.get_video_info(
+                task_source, strict=self.strict_metadata or self.require_titles
+            )
+            if not self.channel_name and not title:
+                self.log(
+                    f"Could not determine a channel or title for "
+                    f"{task_source[:80]}. Refusing to transcribe into a "
+                    "guessed directory."
+                )
+                update_task_status(
+                    job_id, task_source, "failed", "no channel/title metadata"
+                )
+                return
             if is_local:
                 self.channel_name = "local_files"
             update_task_status(job_id, task_source, "processing", title)
@@ -2493,6 +2610,83 @@ def _resolve_sound_events(args) -> bool:
         return False
 
 
+def read_source_urls_from_sidecars(directory: str) -> Dict[str, str]:
+    """Map every subtitle to the URL its sidecar records, one level deep.
+
+    ``make_files`` writes a ``<name>.htm`` whose meta-refresh is the media
+    source, so the URL survives even when the metadata probe failed and the
+    subtitle landed in the wrong directory. That sidecar is the only
+    reliable key for repairing a misplaced file: the filename itself is
+    just a timestamp plus whatever title was guessed.
+
+    Scans the *channel subdirectories* of `directory`, because that is the
+    layout the tool writes (`OUTPUT_DIR/<channel>/<name>.srt`) and what a
+    caller asking about a container wants. SrtPath keys are absolute.
+
+    Returns {srt_path: url} for sidecars that actually carry a URL.
+    """
+    mapping: Dict[str, str] = {}
+    pattern = re.compile(r"URL\s*=\s*['\"]([^'\"]+)['\"]")
+    try:
+        subdirs = [
+            os.path.join(directory, name)
+            for name in sorted(os.listdir(directory))
+        ]
+    except OSError:
+        return mapping
+    for subdir in subdirs:
+        if not os.path.isdir(subdir):
+            continue
+        try:
+            names = sorted(os.listdir(subdir))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".htm"):
+                continue
+            srt_path = os.path.join(subdir, name[: -len(".htm")] + ".srt")
+            if not os.path.exists(srt_path):
+                continue
+            try:
+                with open(
+                    os.path.join(subdir, name),
+                    "r",
+                    encoding="utf-8",
+                    errors="replace",
+                ) as handle:
+                    match = pattern.search(handle.read(4096))
+            except OSError:
+                continue
+            if match:
+                mapping[srt_path] = match.group(1)
+    return mapping
+
+
+def run_channel_repair(args) -> int:
+    """Repair subtitles stuck in a guessed directory. Returns exit code."""
+    import repair_channels
+
+    argv: List[str] = []
+    # These flags are not all on every parser that can reach this handler,
+    # so each is read defensively rather than as a required attribute.
+    output = getattr(args, "output_dir", None)
+    if output and output != OUTPUT_DIR:
+        argv.append(output)
+    browser = getattr(args, "browser", None)
+    if browser:
+        argv += ["--browser", browser]
+    cookies_file = getattr(args, "cookies_file", None)
+    if cookies_file:
+        argv += ["--cookies-file", cookies_file]
+    if getattr(args, "repair_channels_apply", False):
+        argv.append("--apply")
+    if getattr(args, "verbose", False):
+        argv.append("--verbose")
+
+    sys.argv = ["repair_channels"] + argv
+    return repair_channels.main()
+
+
 def build_parser():
     """Build the full CLI parser (importable for tests)."""
     # The catalog is rendered into --help so the model list is discoverable
@@ -2955,6 +3149,31 @@ Examples:
         "audio-tagging model, ~68MB). Default: on when the model is installed.",
     )
     advanced_group.add_argument(
+        "--strict",
+        "--strict-metadata",
+        dest="strict_metadata",
+        action="store_true",
+        help="Fail a task whose channel or title cannot be resolved instead of "
+        "writing it into a guessed directory.",
+    )
+    advanced_group.add_argument(
+        "--require-titles",
+        action="store_true",
+        help="Alias of --strict: demand a resolvable channel and title.",
+    )
+    advanced_group.add_argument(
+        "--repair-channels",
+        action="store_true",
+        help="Move subtitles out of unknown_channel-style directories into "
+        "their real channel folders (needs yt-dlp metadata; uses --browser/"
+        "--cookies-file when given). Dry-runs unless --repair-channels-apply.",
+    )
+    advanced_group.add_argument(
+        "--repair-channels-apply",
+        action="store_true",
+        help="Actually perform the channel repair moves.",
+    )
+    advanced_group.add_argument(
         "--start-time",
         "--start",
         type=str,
@@ -3209,6 +3428,8 @@ def main():
                     temperature=args.temperature,
                     merge_lines=args.merge_lines,
                     keep_labels=args.labels,
+                    strict_metadata=args.strict_metadata,
+                    require_titles=args.require_titles,
                     gpu_layers=args.gpu_layers,
                     sound_events=_resolve_sound_events(args),
                     start_time=args.start_time,
@@ -3340,6 +3561,9 @@ def main():
         model_to_use = _get_model().getName(args.model)
 
     # Handle live stream transcription separately
+    if getattr(args, "repair_channels", False):
+        return run_channel_repair(args)
+
     if args.live:
         if not job_or_source or (
             isinstance(job_or_source, str) and not job_or_source.strip()
@@ -3434,6 +3658,8 @@ def main():
             keep_labels=args.labels,
             sound_events=_resolve_sound_events(args),
             gpu_layers=args.gpu_layers,
+            strict_metadata=args.strict_metadata,
+            require_titles=args.require_titles,
             start_time=args.start_time,
             end_time=args.end_time,
             start_force=args.start_force,

@@ -128,6 +128,8 @@ def resolve_model(
         letters, version = trailing.groups()
         scored: List[ModelMatch] = []
         for name in known:
+            if prefix and not normalise(name).startswith(prefix):
+                continue
             tail = name.partition(_PREFIX_SEP)[2] if _PREFIX_SEP in name else name
             parts = _tokenise(tail)
             if not parts or version not in tail:
@@ -153,6 +155,8 @@ def resolve_model(
     if wanted_initials:
         by_initials: List[ModelMatch] = []
         for name in known:
+            if prefix and not normalise(name).startswith(prefix):
+                continue
             tail = name.partition(_PREFIX_SEP)[2] if _PREFIX_SEP in name else name
             if _initials(_tokenise(tail)) == wanted_initials:
                 score = 0.9
@@ -228,18 +232,20 @@ def disambiguate_positionals(
     # Both present: the source is whichever one looks like media.
     if left and right:
         if looks_like_source(left) and not looks_like_source(right):
-            return left, right
+            resolved, _ = resolve_model(right, known_models)
+            return left, resolved if resolved else right
         if looks_like_source(right) and not looks_like_source(left):
-            return right, left
+            resolved, _ = resolve_model(left, known_models)
+            return right, resolved if resolved else left
         # Neither looks like a path/URL: assume the fast-path order
         # (source first) since that is what this module documents, but let
         # model resolution override it.
         model_l, _ = resolve_model(left, known_models)
         model_r, _ = resolve_model(right, known_models)
         if model_r and not model_l:
-            return left, right
+            return left, model_r
         if model_l and not model_r:
-            return right, left
+            return right, model_l
         return left, right
 
     # One positional: it is the source unless it resolves as a model.

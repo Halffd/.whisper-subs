@@ -239,6 +239,7 @@ class WhisperSubs:
         temperature: Optional[float] = None,
         merge_lines: bool = False,
         keep_labels: bool = False,
+        gpu_layers: Optional[int] = None,
         strict_metadata: bool = False,
         require_titles: bool = False,
         sound_events: bool = False,
@@ -319,6 +320,10 @@ class WhisperSubs:
         self.temperature = temperature
         self.merge_lines = merge_lines
         self.keep_labels = keep_labels
+        # whisper.cpp layer offload. Only the whispercpp adapter acts on it;
+        # threading it here keeps the constructor a complete description of
+        # the run rather than a partial one that callers must special-case.
+        self.gpu_layers = gpu_layers
         # A metadata probe that cannot name the channel is a failure, not a
         # reason to invent one: that is how one directory collected 14,000
         # unrelated videos. Both flags demand the same thing; --strict keeps
@@ -2094,6 +2099,8 @@ class WhisperSubs:
                 merge_lines=self.merge_lines if hasattr(self, "merge_lines") else False,
                 keep_labels=getattr(self, "keep_labels", False),
                 sound_events=getattr(self, "sound_events", False),
+                gpu_layers=getattr(self, "gpu_layers", None),
+                audio_analysis=getattr(self, "sound_events", False),
                 start_time=getattr(self, "start_time", None),
                 end_time=getattr(self, "end_time", None),
                 mpv_auto=getattr(self, "mpv_auto", False),

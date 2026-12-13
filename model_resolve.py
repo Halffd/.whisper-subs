@@ -118,6 +118,30 @@ def resolve_model(
             return bare[0].name, []
         return None, exact[:limit]
 
+    # Provider + version concatenated without colon, e.g. "sherpav3" ->
+    # "sherpa:parakeet-tdt-0.6b-v3". Only when no explicit colon was given.
+    # Try to find a known provider alias that is a prefix of the cleaned string,
+    # then match the remainder as a version against that provider's models.
+    if not prefix and not _PREFIX_SEP in raw:
+        from model import get_context
+        ctx = get_context()
+        adapters = ctx.list_available_adapters()
+        for adapter_info in adapters:
+            prov_prefix = adapter_info["prefix"]
+            norm_prov = normalise(prov_prefix)
+            if cleaned.startswith(norm_prov):
+                rest = cleaned[len(norm_prov):]
+                # rest should be a version-like suffix (e.g. "v3", "v2")
+                if rest and (rest[0].isdigit() or rest.startswith("v")):
+                    # Look for a model under this provider containing the version
+                    for name in known:
+                        if not normalise(name).startswith(norm_prov):
+                            continue
+                        tail = name.partition(_PREFIX_SEP)[2] if _PREFIX_SEP in name else name
+                        if rest in normalise(tail):
+                            return name, []
+                break
+
     # Initials with a trailing version, e.g. "lv3" -> "large-v3". The
     # letters are the initials of a known model and the trailing digits must
     # appear in that model's name, so "lv3" cannot resolve to plain "large".

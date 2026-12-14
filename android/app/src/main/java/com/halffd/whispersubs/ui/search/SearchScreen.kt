@@ -29,9 +29,9 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
@@ -812,16 +812,28 @@ private fun OnlineResultCard(
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Both buttons sit in a narrow column beside the thumbnail.
+                    // The default 24dp horizontal content padding pushed their
+                    // labels past the available width, which made "Open" wrap one
+                    // letter per line; tighter padding keeps both on one line.
                     Button(
                         onClick = { onTranscribe(item) },
+                        contentPadding = PaddingValues(horizontal = 12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                     ) {
-                        Text(if (isLive) "Transcribe Live" else "Transcribe")
+                        Text(
+                            text = if (isLive) "Transcribe Live" else "Transcribe",
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
-                    Button(onClick = { onPlay(item) }) {
-                        Icon(Icons.Filled.OpenInNew, contentDescription = "Open", modifier = Modifier.size(16.dp))
+                    Button(
+                        onClick = { onPlay(item) },
+                        contentPadding = PaddingValues(horizontal = 12.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open", modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Open")
+                        Text("Open", maxLines = 1, softWrap = false)
                     }
                 }
             }

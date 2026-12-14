@@ -124,6 +124,10 @@ def _rewrite_nested_revisions(config: Any) -> Any:
     supports ``revision`` accepts. Configs without ``@`` are untouched.
     """
     if isinstance(config, dict):
+        # Already in pyannote's expanded form: leave it alone so a
+        # `checkpoint` value is never re-split on `@`.
+        if "checkpoint" in config and "revision" in config:
+            return config
         for key, value in list(config.items()):
             if isinstance(value, str) and "@" in value:
                 checkpoint, _, revision = value.partition("@")
@@ -181,6 +185,68 @@ def _load_plain_pyannote(auth_token: str, device: str):
     return pipeline.to(_torch_device(device))
 
 
+def _expand_model_entries(
+    config: Any,
+    model_id: str,
+    revision: Optional[str] = None,
+    subfolder: Optional[str] = None,
+    token: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> Any:
+    """Expand `$model/...` config entries against the *original* repo.
+
+    pyannote expands these itself when the checkpoint is a repo id, but a
+    config *dictionary* loses that context: `Pipeline.from_pretrained` then
+    sets `model_id = Path.cwd()` and `parent_revision = None`, so
+    `$model/segmentation` would resolve to the current working directory
+    instead of the downloaded repository.
+
+    This mirrors pyannote's `expand_subfolders` semantics, but keeps the
+    repo id and revision we fetched the config from.
+    """
+    if isinstance(config, dict):
+        for key, value in list(config.items()):
+            if isinstance(value, str) and value.startswith("$model/"):
+                child = "/".join(value.split("/")[1:])
+                child_revision = revision
+                if "@" in child:
+                    child, child_revision = child.split("@", 1)
+                if subfolder:
+                    child = f"{subfolder.rstrip('/')}/{child.lstrip('/')}"
+                config[key] = {
+                    "checkpoint": model_id,
+                    "revision": child_revision,
+                    "subfolder": child,
+                    "token": token,
+                    "cache_dir": cache_dir,
+                }
+                continue
+            _expand_model_entries(
+                config[key], model_id, revision, subfolder, token, cache_dir
+            )
+    elif isinstance(config, list):
+        for index, value in enumerate(config):
+            if isinstance(value, str) and value.startswith("$model/"):
+                child = "/".join(value.split("/")[1:])
+                child_revision = revision
+                if "@" in child:
+                    child, child_revision = child.split("@", 1)
+                if subfolder:
+                    child = f"{subfolder.rstrip('/')}/{child.lstrip('/')}"
+                config[index] = {
+                    "checkpoint": model_id,
+                    "revision": child_revision,
+                    "subfolder": child,
+                    "token": token,
+                    "cache_dir": cache_dir,
+                }
+                continue
+            _expand_model_entries(
+                config[index], model_id, revision, subfolder, token, cache_dir
+            )
+    return config
+
+
 def _load_pyannote_from_config(
     model: str, auth_token: str, kwargs: dict, params: Any
 ):
@@ -199,12 +265,14 @@ def _load_pyannote_from_config(
     except Exception:
         return _Pipeline.from_pretrained(model, **kwargs)
 
+    token = kwargs.get("token") or kwargs.get("use_auth_token")
+    revision = kwargs.get("revision")
     try:
         config_path = hf_hub_download(
             model,
             "config.yaml",
-            token=kwargs.get("token") or kwargs.get("use_auth_token"),
-            revision=kwargs.get("revision"),
+            token=token,
+            revision=revision,
         )
     except Exception:
         # Fall back to pyannote's own loader (e.g. a local checkpoint dir).
@@ -213,6 +281,17 @@ def _load_pyannote_from_config(
     with open(config_path, "r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
 
+    # `$model/...` entries must be expanded first: they may carry their own
+    # `@revision` suffix, and the rewrite below would otherwise turn
+    # `$model/segmentation@2022.07` into a bogus `$model/...` checkpoint.
+    _expand_model_entries(
+        config,
+        model,
+        revision=revision,
+        subfolder=kwargs.get("subfolder"),
+        token=token,
+        cache_dir=kwargs.get("cache_dir"),
+    )
     _rewrite_nested_revisions(config)
 
     # A config dict cannot carry `revision`/`subfolder` alongside itself.

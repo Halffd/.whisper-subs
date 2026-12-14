@@ -274,6 +274,79 @@ def test_pyannote_nested_revision_rewrite():
     print("  [PASS] nested repo@revision entries rewritten to dict form")
 
 
+def test_pyannote_model_entries_expand_against_the_repo():
+    """`$model/...` entries must resolve to the repo, not the cwd.
+
+    A config *dictionary* carries no repo context: pyannote sets
+    `model_id = Path.cwd()` and `parent_revision = None`, so
+    `$model/segmentation` would expand to the working directory instead
+    of the repository the config came from.
+    """
+    from diarize import _expand_model_entries
+
+    config = {
+        "pipeline": {
+            "params": {
+                "segmentation": "$model/segmentation",
+                "segmentation_pinned": "$model/segmentation@2022.07",
+                "embedding": "$model/embedding",
+            }
+        },
+        "items": ["$model/embedding"],
+        "plain": "speechbrain/spkrec-ecapa-voxceleb",
+    }
+    expanded = _expand_model_entries(
+        config,
+        "pyannote/speaker-diarization",
+        revision="2.1",
+        token="test-token",
+    )
+
+    params = expanded["pipeline"]["params"]
+    assert params["segmentation"]["checkpoint"] == (
+        "pyannote/speaker-diarization"
+    ), params["segmentation"]
+    assert params["segmentation"]["revision"] == "2.1", params["segmentation"]
+    assert params["segmentation"]["subfolder"] == "segmentation", (
+        params["segmentation"]
+    )
+
+    # An explicit `@revision` on the entry wins over the parent's.
+    assert params["segmentation_pinned"]["revision"] == "2022.07", (
+        params["segmentation_pinned"]
+    )
+    assert params["segmentation_pinned"]["subfolder"] == "segmentation"
+
+    # Entries inside lists are expanded too.
+    assert expanded["items"][0]["checkpoint"] == (
+        "pyannote/speaker-diarization"
+    ), expanded["items"][0]
+
+    # Plain repo names are untouched.
+    assert expanded["plain"] == "speechbrain/spkrec-ecapa-voxceleb"
+    print("  [PASS] $model entries expand against the original repo")
+
+
+def test_pyannote_rewrite_leaves_expanded_entries_alone():
+    """An already-expanded entry must not be re-split on `@`."""
+    from diarize import _rewrite_nested_revisions
+
+    config = {
+        "segmentation": {
+            "checkpoint": "pyannote/speaker-diarization",
+            "revision": "2.1",
+            "subfolder": "segmentation",
+        }
+    }
+    rewritten = _rewrite_nested_revisions(config)
+    assert rewritten["segmentation"] == {
+        "checkpoint": "pyannote/speaker-diarization",
+        "revision": "2.1",
+        "subfolder": "segmentation",
+    }, rewritten["segmentation"]
+    print("  [PASS] expanded entries survive the revision rewrite")
+
+
 def test_pyannote_revision_error_is_not_raised():
     """The pyannote loader must not trip pyannote 4.x's `@` rejection.
 
@@ -326,6 +399,88 @@ def test_pyannote_revision_error_is_not_raised():
         # The loader fell back to pyannote's own path (no config rewrite).
         assert "@" not in str(checkpoint), checkpoint
     print("  [PASS] pyannote loader avoids the `@` revision rejection")
+
+
+def test_pyannote_loader_expands_model_entries_from_local_config():
+    """The loader must expand `$model/...` against the repo it fetched.
+
+    End-to-end over a local fixture config (no network): a `$model/...`
+    entry must arrive at `Pipeline.from_pretrained` as a dict pointing at
+    the repo id, never at the current working directory.
+    """
+    import inspect
+    import os
+    import tempfile
+
+    import diarize as _diarize
+
+    pyannote = pytest_importorskip_pyannote()
+    if pyannote is None:
+        return
+
+    fixture = """
+pipeline:
+  name: pyannote.audio.pipelines.SpeakerDiarization
+  params:
+    embedding: speechbrain/spkrec-ecapa-voxceleb
+    segmentation: $model/segmentation
+    segmentation_pinned: $model/segmentation@2022.07
+"""
+    tmp = tempfile.mkdtemp()
+    config_path = os.path.join(tmp, "config.yaml")
+    with open(config_path, "w", encoding="utf-8") as handle:
+        handle.write(fixture)
+
+    params = inspect.signature(pyannote.Pipeline.from_pretrained).parameters
+    kwargs = {"token": "test-token"}
+
+    seen = {}
+
+    def fake_from_pretrained(checkpoint, **kw):
+        seen["checkpoint"] = checkpoint
+        return "pipeline"
+
+    original = pyannote.Pipeline.from_pretrained
+    try:
+        pyannote.Pipeline.from_pretrained = staticmethod(fake_from_pretrained)
+
+        # Stub the hub download so the test is offline and deterministic.
+        # `_load_pyannote_from_config` imports hf_hub_download inside the
+        # function, so patch the module attribute it resolves.
+        import huggingface_hub
+
+        def fake_download(repo, filename, **kw):
+            assert filename == "config.yaml", filename
+            return config_path
+
+        real_hub_download = huggingface_hub.hf_hub_download
+        huggingface_hub.hf_hub_download = fake_download
+        try:
+            result = _diarize._load_pyannote_from_config(
+                "pyannote/speaker-diarization", "test-token", kwargs, params
+            )
+        finally:
+            huggingface_hub.hf_hub_download = real_hub_download
+    finally:
+        pyannote.Pipeline.from_pretrained = original
+
+    assert result == "pipeline", result
+    checkpoint = seen["checkpoint"]
+    assert isinstance(checkpoint, dict), checkpoint
+    pipeline_params = checkpoint["pipeline"]["params"]
+
+    segmentation = pipeline_params["segmentation"]
+    assert segmentation["checkpoint"] == "pyannote/speaker-diarization", (
+        segmentation
+    )
+    assert segmentation["subfolder"] == "segmentation", segmentation
+    # Must not be the cwd: that is what pyannote would have used.
+    assert segmentation["checkpoint"] != os.getcwd(), segmentation
+
+    pinned = pipeline_params["segmentation_pinned"]
+    assert pinned["checkpoint"] == "pyannote/speaker-diarization", pinned
+    assert pinned["revision"] == "2022.07", pinned
+    print("  [PASS] loader expands $model entries against the fetched repo")
 
 
 def pytest_importorskip_pyannote():
@@ -1619,6 +1774,9 @@ def main():
         test_vad_engine_env_fallback,
         test_diarize_engine_accepted_by_process_create,
         test_pyannote_nested_revision_rewrite,
+        test_pyannote_model_entries_expand_against_the_repo,
+        test_pyannote_rewrite_leaves_expanded_entries_alone,
+        test_pyannote_loader_expands_model_entries_from_local_config,
         test_pyannote_revision_error_is_not_raised,
         test_vad_cli_flags_parse,
         test_vad_defaults_off,

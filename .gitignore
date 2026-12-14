@@ -33,3 +33,6 @@ venv
 download
 downloadsx
 .opencode
+# Downloaded model weights (whisper.cpp ggml-*.bin and friends) can be
+# gigabytes; never commit them.
+models/

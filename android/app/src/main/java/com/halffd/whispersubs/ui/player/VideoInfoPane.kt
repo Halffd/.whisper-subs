@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -335,7 +337,14 @@ fun AdaptivePlayerLayout(
     topBar: @Composable () -> Unit = {},
     paneContentPadding: PaddingValues = PaddingValues(16.dp),
 ) {
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            // The player area keeps the dark backdrop the old outer Box
+            // provided; without it the space around the video falls back
+            // to the parent surface colour.
+            .background(Color(0xFF0D1117)),
+    ) {
         if (maxWidth >= WIDE_BREAKPOINT_DP) {
             // Wide: video pinned left, pane in its own scroll column right.
             Column(modifier = Modifier.fillMaxSize()) {

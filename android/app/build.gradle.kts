@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
     id("com.google.dagger.hilt.android")
+    // The legacy "kotlin-android"/"kotlin-kapt" ids are the ones the
+    // Kotlin Gradle plugin still registers the android extension and the
+    // annotation-processing task under; dropping them leaves kapt with
+    // no Android target and the Compose sources unresolvable.
     id("kotlin-android")
     id("kotlin-kapt")
 }

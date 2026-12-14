@@ -349,8 +349,16 @@ class TestRunner:
                 params = inspect.signature(func).parameters
                 assert params["show_segments"].default is False, func.__name__
                 assert "source_info" in params, func.__name__
-            assert WhisperSubs.__init__.__defaults__[-1] is False
-            assert LiveStreamTranscriber.__init__.__defaults__[-1] is False
+            # The flag is not the last parameter of either constructor, so
+            # look it up by name instead of indexing __defaults__[-1].
+            ws_params = inspect.signature(WhisperSubs.__init__).parameters
+            assert ws_params["show"].default is False, "WhisperSubs.show"
+            live_params = inspect.signature(
+                LiveStreamTranscriber.__init__
+            ).parameters
+            assert live_params["show_segments"].default is False, (
+                "LiveStreamTranscriber.show_segments"
+            )
             self._record("--show wiring", "PASS", "opt-in, default False")
         except Exception as e:
             self._record("--show wiring", "FAIL", str(e))
@@ -394,6 +402,7 @@ class TestRunner:
                 ws = bare(
                     log_file=None,
                     specified_browser=None,
+                    cookie_file=None,
                     info_cache={},
                     source_info_cache={},
                     channel_thumb_cache={},
@@ -5153,6 +5162,13 @@ def main():
     feature_suite = os.path.join(
         os.path.dirname(__file__), "test_feature_pairing.py"
     )
+    player_client_suite = os.path.join(
+        os.path.dirname(__file__), "test_player_client.py"
+    )
+    ytdlp_suite = os.path.join(os.path.dirname(__file__), "test_ytdlp_arg.py")
+    ytdlp_update_suite = os.path.join(
+        os.path.dirname(__file__), "test_ytdlp_autoupdate.py"
+    )
     real_suite = os.path.join(os.path.dirname(__file__), "test_real_media.py")
     if os.path.exists(feature_suite):
         try:
@@ -5181,6 +5197,99 @@ def main():
                 )
         except Exception as e:
             runner._record("Feature suite (distil/VAD/diarize)", "FAIL", str(e))
+
+    if os.path.exists(player_client_suite):
+        try:
+            import subprocess
+
+            result = subprocess.run(
+                [sys.executable, player_client_suite],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=os.path.join(os.path.dirname(__file__), ".."),
+            )
+            passed = result.stdout.count("[PASS]")
+            if result.returncode == 0:
+                runner._record(
+                    "Player-client suite (HTTP 403 retries)",
+                    "PASS",
+                    f"{passed} passed",
+                )
+            else:
+                failures = [
+                    line for line in result.stdout.splitlines() if "FAIL" in line
+                ]
+                runner._record(
+                    "Player-client suite (HTTP 403 retries)",
+                    "FAIL",
+                    "; ".join(failures) or result.stdout[-500:],
+                )
+        except Exception as e:
+            runner._record("Player-client suite (HTTP 403 retries)", "FAIL", str(e))
+
+    if os.path.exists(ytdlp_suite):
+        try:
+            import subprocess
+
+            result = subprocess.run(
+                [sys.executable, ytdlp_suite],
+                capture_output=True,
+                text=True,
+                # This suite drives real yt-dlp calls, so it needs more than
+                # the 120s the lightweight suites get.
+                timeout=600,
+                cwd=os.path.join(os.path.dirname(__file__), ".."),
+            )
+            passed = result.stdout.count("[PASS]")
+            if result.returncode == 0:
+                runner._record(
+                    "--ytdlp suite (system yt-dlp download)",
+                    "PASS",
+                    f"{passed} passed",
+                )
+            else:
+                failures = [
+                    line for line in result.stdout.splitlines() if "FAIL" in line
+                ]
+                runner._record(
+                    "--ytdlp suite (system yt-dlp download)",
+                    "FAIL",
+                    "; ".join(failures) or result.stdout[-500:],
+                )
+        except Exception as e:
+            runner._record("--ytdlp suite (system yt-dlp download)", "FAIL", str(e))
+
+    if os.path.exists(ytdlp_update_suite):
+        try:
+            import subprocess
+
+            result = subprocess.run(
+                [sys.executable, ytdlp_update_suite],
+                capture_output=True,
+                text=True,
+                # Also drives a real pip/uv upgrade path.
+                timeout=600,
+                cwd=os.path.join(os.path.dirname(__file__), ".."),
+            )
+            passed = result.stdout.count("[PASS]")
+            if result.returncode == 0:
+                runner._record(
+                    "yt-dlp auto-update suite",
+                    "PASS",
+                    f"{passed} passed",
+                )
+            else:
+                failures = [
+                    line for line in result.stdout.splitlines() if "FAIL" in line
+                ]
+                runner._record(
+                    "yt-dlp auto-update suite",
+                    "FAIL",
+                    "; ".join(failures) or result.stdout[-500:],
+                )
+        except Exception as e:
+            runner._record("yt-dlp auto-update suite", "FAIL", str(e))
 
     if os.path.exists(real_suite):
         try:

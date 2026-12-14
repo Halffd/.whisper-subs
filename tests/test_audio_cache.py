@@ -64,6 +64,21 @@ def _bare_ws(**attrs):
 
     obj = WhisperSubs.__new__(WhisperSubs)
     obj.log = lambda message: None
+    # Attributes download_audio() reads, so a partial instance behaves like
+    # a real one even when the test only cares about the cache.
+    obj.model_name = "large-v3"
+    obj.specified_browser = None
+    obj.cookie_file = None
+    obj.force = True
+    obj.save_video = False
+    obj.save_thumbnail = False
+    obj.yt_player_client = None
+    obj.ytdlp_autoupgrade = False
+    obj._ytdlp_upgraded = False
+    obj.prefetched_media = {}
+    obj.prefetched_meta = {}
+    obj.source_info_cache = {}
+    obj._temp_media_dirs = []
     for key, value in attrs.items():
         setattr(obj, key, value)
     return obj

@@ -3967,7 +3967,7 @@ file_handler.setLevel(logging.DEBUG)
 file_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
 whisper_logger.addHandler(file_handler)
 
-os.makedirs(os.path.dirname(r"{srt_file}"), exist_ok=True)
+os.makedirs(os.path.dirname(r"{srt_file}") or ".", exist_ok=True)
 
 @dataclass
 class Segment:

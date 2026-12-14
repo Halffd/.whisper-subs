@@ -11,8 +11,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -21,10 +21,10 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.halffd.whispersubs.data.ApiClient
 import com.halffd.whispersubs.data.LocalLibraryRepository
+import com.halffd.whispersubs.data.MediaLinks
 import com.halffd.whispersubs.data.ServerConfig
 import com.halffd.whispersubs.ui.channels.ChannelsScreen
 import com.halffd.whispersubs.ui.channels.ChannelVideosScreen
-import com.halffd.whispersubs.ui.connect.ConnectScreen
 import com.halffd.whispersubs.ui.home.HomeScreen
 import com.halffd.whispersubs.ui.home.VideosScreen
 import com.halffd.whispersubs.ui.history.HistoryScreen
@@ -56,7 +56,13 @@ class MainActivity : ComponentActivity() {
 
     private var isConnected by mutableStateOf(false)
 
-    /** Pending route from an onNewIntent deep link; consumed by AppNavHost. */
+    /**
+     * Pending route from an onNewIntent deep link.
+     *
+     * `AppNavHost` is a private top-level composable, so it cannot read this
+     * activity's private field directly — the initial route is passed in and
+     * later ones arrive through [onNewIntent] via [consumeDeepLink].
+     */
     private val deepLinkRoute = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,6 +75,13 @@ class MainActivity : ComponentActivity() {
                     AppNavHost(
                         startDestination = if (isConnected) "home" else "connect",
                         initialDeepLink = deepLink,
+                        // Observed state, not a callback: reading
+                        // deepLinkRoute.value here subscribes this
+                        // composition to it, so a link that arrives via
+                        // onNewIntent after the NavHost is up recomposes
+                        // and the keyed effect below navigates to it.
+                        liveDeepLink = deepLinkRoute.value,
+                        onLiveDeepLinkConsumed = { deepLinkRoute.value = null },
                         onConnected = { isConnected = true },
                         serverConfig = serverConfig,
                     )
@@ -132,11 +145,14 @@ class MainActivity : ComponentActivity() {
 private fun AppNavHost(
     startDestination: String,
     initialDeepLink: String? = null,
+    /** The route a late deep link (onNewIntent) parked, if any. */
+    liveDeepLink: String?,
+    /** Clears [liveDeepLink] once it has been navigated to. */
+    onLiveDeepLinkConsumed: () -> Unit,
     onConnected: () -> Unit,
     serverConfig: ServerConfig,
 ) {
     val navController: NavHostController = rememberNavController()
-    val context = LocalContext.current
 
     // A deep link can arrive before (intent) or after (onNewIntent, kept on
     // the activity as state) the NavHost composes. Both paths land here:
@@ -153,11 +169,13 @@ private fun AppNavHost(
         }
     }
     LaunchedEffect(Unit) { consumeDeepLink(pendingDeepLink.value) }
-    (context as? MainActivity)?.let { activity ->
-        LaunchedEffect(activity.deepLinkRoute.value) {
-            consumeDeepLink(activity.deepLinkRoute.value)
-            activity.deepLinkRoute.value = null
-        }
+    // Keyed on the route itself, so a link that arrives after this
+    // composition started re-runs the effect and navigates to it. A
+    // one-shot LaunchedEffect(Unit) would read the route once, before
+    // onNewIntent could set it, and drop the link.
+    LaunchedEffect(liveDeepLink) {
+        consumeDeepLink(liveDeepLink)
+        onLiveDeepLinkConsumed()
     }
 
     NavHost(navController = navController, startDestination = startDestination) {

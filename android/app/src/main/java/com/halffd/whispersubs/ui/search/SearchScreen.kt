@@ -91,6 +91,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 
 private val SCOPES = listOf("Local", "Subtitles", "YouTube", "Twitch")
 private val SORT_OPTIONS = listOf("date", "views", "duration", "title")
@@ -131,6 +133,16 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
     var includeAutomatic by remember { mutableStateOf(false) }
 
     /** Fetch the chosen track; empty language -> best available (server-side). */
+    fun queueLinkDownload(url: String) {
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+            val result = apiClient.startDownload(url)
+            withContext(Dispatchers.Main) {
+                result.onSuccess { entry -> downloadState = entry }
+                    .onFailure { error = it.message ?: "Could not start that link" }
+                isSearching = false
+            }
+        }
+    }
     fun fetchCaptionTrack(track: CaptionTrackInfo) {
         val link = pendingLinkUrl
         if (link.isBlank()) return
@@ -149,21 +161,10 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
         }
     }
 
-    /** Queue a link for server-side download + transcription (no captions). */
-    fun queueLinkDownload(url: String) {
-        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
-            val result = apiClient.startDownload(url)
-            kotlinx.coroutines.withContext(Dispatchers.Main) {
-                result.onSuccess { entry -> downloadState = entry }
-                    .onFailure { error = it.message ?: "Could not start that link" }
-                isSearching = false
-            }
-        }
-    }
 
     // Suggestions / history (autocomplete)
     var searchFocused by remember { mutableStateOf(false) }
-    var suggestions by remember { mutableStateOf<List<Suggestion>>(emptyList<>())
+    var suggestions by remember { mutableStateOf<List<Suggestion>>(emptyList()) }
 
     // Debounced autocomplete fetch while the search field is focused
     LaunchedEffect(query, searchFocused) {
@@ -219,14 +220,14 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
                 when (scope) {
                     "Local" -> {
                         val results = LocalSearch.search(context, q)
-                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main) {
                             localResults = results
                             isSearching = false
                         }
                     }
                     "Subtitles" -> {
                         val result = apiClient.searchSubtitles(q)
-                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main) {
                             result.onSuccess { videoResults = it.results }
                                 .onFailure { error = it.message ?: "Search failed" }
                             isSearching = false
@@ -234,7 +235,7 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
                     }
                     "YouTube" -> {
                         val result = apiClient.searchYoutube(q, limit = 15)
-                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main) {
                             result.onSuccess { onlineResults = it.results }
                                 .onFailure { error = it.message ?: "Search failed" }
                             isSearching = false
@@ -251,7 +252,7 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
                             type = twitchType,
                             sort = sort,
                         )
-                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main) {
                             result.onSuccess {
                                 twitchLive = it.live
                                 onlineResults = it.vods
@@ -261,7 +262,7 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
                     }
                 }
             } catch (e: Exception) {
-                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                withContext(Dispatchers.Main) {
                     error = e.message ?: "Search failed"
                     isSearching = false
                 }
@@ -294,7 +295,7 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
         val client = ApiClient(ServerConfig.getInstance(context))
         CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             val startResult = client.startDownload(source)
-            val entry = kotlinx.coroutines.withContext(Dispatchers.Main) {
+            val entry = withContext(Dispatchers.Main) {
                 startResult.onSuccess { downloadState = it }
                     .onFailure { e ->
                         Toast.makeText(context, "Download failed: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -308,12 +309,12 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
                 delay(1500)
                 val statusResult = client.getDownloadStatus(current.download_id)
                 current = statusResult.getOrNull() ?: current
-                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                withContext(Dispatchers.Main) {
                     downloadState = current
                 }
             }
 
-            kotlinx.coroutines.withContext(Dispatchers.Main) {
+            withContext(Dispatchers.Main) {
                 if (current.status == "completed" && current.rel_path != null) {
                     val mediaPath = current.rel_path
                     val route = "player/${Uri.encode(current.download_id)}" +
@@ -339,7 +340,7 @@ fun SearchScreen(navController: NavController, initialQuery: String = "") {
         val source = item.url ?: return
         CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             val result = ApiClient(ServerConfig.getInstance(context)).startTranscription(source)
-            kotlinx.coroutines.withContext(Dispatchers.Main) {
+            withContext(Dispatchers.Main) {
                 result.onSuccess { task ->
                     Toast.makeText(context, "Transcription queued: ${task.task_id}", Toast.LENGTH_SHORT).show()
                 }.onFailure { e ->
@@ -994,7 +995,7 @@ private fun CaptionChoiceCard(
 ) {
     // One row per language; YouTube lists several formats for the same
     // language, and the server converts the cheapest, so show the format too.
-    val byLang = tracks.groupBy { it.lang.lower().split("-")[0] }
+    val byLang = tracks.groupBy { it.lang.lowercase(Locale.ROOT).split("-")[0] }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),

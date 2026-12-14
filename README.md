@@ -284,6 +284,95 @@ HF_API_KEY=hf_...
 GOOGLE_APPLICATION_CREDENTIALS=/path/to/gcp-sa.json
 ```
 
+### YouTube downloads and player clients
+
+`yt-dlp` picks the YouTube player client itself and obtains the
+proof-of-origin token that the media endpoints require, so WhisperSubs
+leaves that choice alone. Pinning a client — `--yt-player-client web`, an
+mpv/ydl `player_client=android` style config, an old yt-dlp build — skips
+that negotiation and is the usual cause of:
+
+```
+ERROR: unable to download video data: HTTP Error 403: Forbidden
+ERROR: [youtube] …: Requested format is not available
+```
+
+Practical order of fixes:
+
+1. Let yt-dlp choose (the default here) — no `--yt-player-client`.
+2. Keep yt-dlp current: `uv pip install -U yt-dlp` (unpinned in
+   `requirements.txt` on purpose). YouTube moves faster than release tags.
+3. Be logged into youtube.com in the browser named by `--browser`
+   (default `firefox`), or pass `--cookies-file`.
+4. Only if a single video still fails: `--yt-player-client tv_embedded`,
+   then rerun so the built-in fallback ladder (`tv_embedded` → `default` →
+   yt-dlp defaults) is tried automatically.
+
+Playback in mpv is a different process: mpv resolves its own formats
+(often the top AV1 tier, which needs a PO token mpv lacks). Point it at a
+lower tier — e.g. `--ytdl-format=bestvideo[height<=720]+bestaudio/best`
+— or update mpv's yt-dlp and its ytdl_hook cookies setting.
+
+### Downloading with the system yt-dlp
+
+`--ytdlp URL` runs the **system** yt-dlp (the one on `PATH`, with your own
+config and cookies) instead of the copy bundled with the project, so a
+broken project venv does not block a download:
+
+```bash
+# Download with the system yt-dlp, transcribe, file as usual
+wsub 6 --ytdlp https://www.youtube.com/watch?v=ExIBk45vgeI
+
+# Forward flags to that binary (audio only, or cookies from Chrome)
+wsub 6 --ytdlp URL --ytdlp-args "-f bestaudio[ext=m4a]"
+wsub 6 --ytdlp URL --ytdlp-args "--cookies-from-browser chrome"
+
+# Keep the downloaded media instead of removing the temp dir afterwards
+wsub 6 --ytdlp URL --ytdlp-keep
+```
+
+The subtitle check happens **before** the download: the metadata probe
+(title, channel, upload date) runs first, and if the video already has
+human captions they are saved and no media is fetched at all — a video
+with captions never wastes a download. The media itself goes to a temp
+directory when it is really needed, transcription runs against that file,
+and the subtitle, wrappers and metadata land in the same
+`~/Documents/Youtube-Subs/<channel>/` place with the same
+`YYYY-MM-DD_HH-MM_Title.<model>.srt` name the plain URL path produces —
+the metadata comes from the system binary, not the bundled library. If
+the default format is rejected (the AV1 tiers are the usual 403), one
+audio-only retry runs automatically, since audio is all transcription
+needs; pass a format yourself to control it. The temp dir is deleted when
+the job ends (`--ytdlp-keep` disables that), and the converted audio also
+lands in the audio cache. `--mpv`/`--run` play the downloaded file rather
+than the URL (re-resolving the URL is what provoked those 403s).
+
+### Automatic yt-dlp update
+
+When a download fails on the player/extractor (HTTP 403, "requested format
+is not available", "page needs to be reloaded"), yt-dlp is updated
+automatically — once per run — and the download retried with the new
+build:
+
+```bash
+pip install --upgrade "yt-dlp[default] @ \
+  https://github.com/yt-dlp/yt-dlp-master-builds/releases/latest/download/yt-dlp.tar.gz"
+```
+
+Master builds follow yt-dlp HEAD, so they pick up the player changes that
+cause those 403s days before a tagged release does. It runs `pip install`
+when the venv has pip and falls back to `uv pip install --python
+<this venv>` when it does not (the usual `uv`-created virtualenv). Only
+**this project's virtualenv** is written to — nowhere near the system
+Python; run outside a venv it prints that command instead of running it.
+The update happens at most once per run, and `--no-ytdlp-upgrade` turns it
+off. It covers the plain download path — the one that uses the bundled
+library — and not the `--ytdlp` path, which deliberately uses the system
+binary instead. It does not fire when the browser's cookie jar cannot be
+read at all (that is a cookie problem, not an extractor one), but a
+yt-dlp-level "Sign in to confirm you're not a bot" failure does count as
+a rejected player and does trigger an update.
+
 ### Custom VAD
 
 Adapter models (`whisperx:…`) trim silence with a VAD before transcribing.

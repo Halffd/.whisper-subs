@@ -12,8 +12,10 @@ import argparse
 import datetime
 import re
 import subprocess
+import tempfile
 import time
 import shutil
+import shlex
 import threading
 import glob
 import random
@@ -27,6 +29,14 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qs, urlparse
 from typing import Optional, List, Dict, Any, Tuple, Union
+
+# HF_TOKEN and friends are read from a .env in the project root so the CLI
+# needs no manual `export`; an already-set environment variable always wins.
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
 # Lazy imports - only import when needed
 _transcribe_module = None
@@ -60,6 +70,15 @@ def _get_twitch_vod():
     return _twitch_vod_module
 
 
+def _in_virtualenv() -> bool:
+    """Is this interpreter inside a virtualenv (or otherwise not system)?
+
+    Used as the gate for installs: a project venv can be refreshed in
+    place, the system Python must never be.
+    """
+    return sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+
+
 def _get_model():
     """Lazy import for model module"""
     global _model_module
@@ -87,6 +106,41 @@ EMPTY_SRT_FILE = os.path.join(OUTPUT_DIR, "empty_srts.txt")
 # An existing subtitle with fewer entries than this is treated as
 # unfinished, so a truncated or placeholder file gets re-transcribed.
 MIN_EXISTING_SRT_LINES = 2
+# yt-dlp resolves the YouTube player client, and the proof-of-origin token
+# that YouTube's media endpoints now require, on its own. Pinning a fixed
+# client list (e.g. player_client=["android", "web"]) bypasses that logic:
+# with current yt-dlp such extractions either yield no formats at all
+# ("Requested format is not available") or produce signed URLs that the
+# media server rejects with HTTP 403. The first entry is therefore
+# yt-dlp's own default client selection; the rest are only tried when
+# YouTube blocks the default one for a particular video.
+YT_PLAYER_CLIENT_FALLBACKS: Tuple[Optional[List[str]], ...] = (
+    ["default"],
+    ["tv_embedded"],
+    None,
+)
+# The yt-dlp build that follows master: YouTube rotates its player and
+# tokens faster than tagged releases appear, so a project venv pinned at
+# an older build is what produces "unable to download video data: HTTP
+# Error 403: Forbidden" on a video that plays fine elsewhere.
+YTDLP_MASTER_BUILD_SPEC = (
+    "yt-dlp[default] @ https://github.com/yt-dlp/yt-dlp-master-builds/"
+    "releases/latest/download/yt-dlp.tar.gz"
+)
+# Failures that mean "this player client is rejected" rather than
+# "this video cannot be downloaded at all", and so warrant the next one.
+YT_PLAYER_CLIENT_ERRORS = (
+    "403",
+    "forbidden",
+    "requested format is not available",
+    "no video formats found",
+    "no formats found",
+    "unable to extract",
+    "sign in",
+    "needs to be reloaded",
+    "po token",
+    "playability",
+)
 # Ensure config directories exist
 os.makedirs(CONFIG_DIR, exist_ok=True)
 # Ensure OUTPUT_DIR exists (handle case where parent might be a file)
@@ -228,6 +282,7 @@ class WhisperSubs:
         run_mpv: bool = False,
         browser: str = "firefox",
         cookie_file: Optional[str] = None,
+        yt_player_client: Optional[str] = None,
         strict_language_tier: bool = False,
         force_retry: bool = False,
         vad_filter: Optional[bool] = None,
@@ -259,6 +314,10 @@ class WhisperSubs:
         vad_params_extra: Optional[Dict[str, str]] = None,
         playlist_mode: Optional[str] = None,
         playlist_path: Optional[str] = None,
+        ytdlp: bool = False,
+        ytdlp_args: Optional[str] = None,
+        ytdlp_keep: bool = False,
+        ytdlp_autoupgrade: bool = True,
         save_video: bool = False,
         save_thumbnail: bool = True,
         show: bool = False,
@@ -282,6 +341,7 @@ class WhisperSubs:
         self.run_mpv = run_mpv
         self.specified_browser = browser
         self.cookie_file = cookie_file
+        self.yt_player_client = self._parse_yt_player_client(yt_player_client)
         # '' means probed and none found; None means not probed yet.
         self._cookie_browser_cache: Optional[str] = None
         self.force_cookies = True if browser else False
@@ -289,6 +349,20 @@ class WhisperSubs:
         self.save_video = save_video
         self.save_thumbnail = save_thumbnail
         self.show = show
+        # --ytdlp: media fetched with the *system* yt-dlp into a temp dir,
+        # then transcribed and filed where the URL path would have put it.
+        self.ytdlp = ytdlp
+        self.ytdlp_args = ytdlp_args
+        self.ytdlp_keep = ytdlp_keep
+        self.ytdlp_autoupgrade = ytdlp_autoupgrade
+        # One yt-dlp update per run: a failing download is not a licence
+        # to reinstall on every retry.
+        self._ytdlp_upgraded = False
+        # source URL -> (media file, temp work dir)
+        self.prefetched_media: Dict[str, Tuple[str, str]] = {}
+        # source URL -> info dict of the --ytdlp download
+        self.prefetched_meta: Dict[str, Dict[str, Any]] = {}
+        self._temp_media_dirs: List[str] = []
         self.model = None
         self.log_file = os.path.join(
             os.path.expanduser("~/.config/WhisperSubs"), "whisper_subs.log"
@@ -475,6 +549,43 @@ class WhisperSubs:
             "it (equivalent to yt-dlp's --cookies-from-browser)."
         )
 
+    def _parse_yt_player_client(self, value: Optional[str]) -> Optional[List[str]]:
+        """Turn the --yt-player-client option into a yt-dlp player_client list.
+
+        Accepts a single client ("web") or a comma-separated list
+        ("web,mweb"), plus "-web" to drop one from yt-dlp's own default set.
+        An empty string means "no explicit client", which is the same as the
+        default entry of YT_PLAYER_CLIENT_FALLBACKS.
+        """
+        if not value:
+            return None
+        return [part for part in (p.strip() for p in value.split(",")) if part]
+
+    def _player_client_candidates(self) -> List[Optional[List[str]]]:
+        """Player client sets to try, in order.
+
+        Normally just yt-dlp's default ("default"); an explicit
+        --yt-player-client pins the first entry and keeps the built-in
+        fallbacks after it.
+        """
+        if self.yt_player_client:
+            candidates: List[Optional[List[str]]] = [self.yt_player_client]
+        else:
+            candidates = []
+        for client in YT_PLAYER_CLIENT_FALLBACKS:
+            if client != (candidates[0] if candidates else None):
+                candidates.append(client)
+        return candidates
+
+    def _player_client_opts(
+        self, player_client: Optional[List[str]]
+    ) -> Dict[str, Any]:
+        """youtube extractor args for one player client set ({} = let yt-dlp
+        decide)."""
+        if not player_client:
+            return {}
+        return {"extractor_args": {"youtube": {"player_client": player_client}}}
+
     def _get_ytdlp_base_opts(self, **extra_opts) -> Dict[str, Any]:
         """Get base yt-dlp options with cookies from browser (required for YouTube)."""
         base_opts = {
@@ -495,6 +606,436 @@ class WhisperSubs:
             base_opts["cookiefile"] = self.cookie_file
         base_opts.update(extra_opts)
         return base_opts
+
+    def find_system_ytdlp(self) -> Optional[str]:
+        """Path to the yt-dlp binary installed on this machine.
+
+        The bundled yt-dlp only moves when this project does, while the
+        system binary is what the user keeps current for the rest of the
+        machine — newer extractors, their own config (cookies, player
+        client). --ytdlp downloads through that one instead.
+        """
+        path = shutil.which("yt-dlp")
+        if path:
+            return path
+        for candidate in (
+            os.path.expanduser("~/.local/bin/yt-dlp"),
+            "/usr/local/bin/yt-dlp",
+            "/usr/bin/yt-dlp",
+            "/opt/homebrew/bin/yt-dlp",
+        ):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    @staticmethod
+    def _largest_downloaded_file(work_dir: str) -> Optional[str]:
+        """The media yt-dlp actually wrote into work_dir.
+
+        yt-dlp leaves .part files behind for interrupted fragments and
+        sidecars (.info.json, .txt) next to the media, so pick the
+        largest non-sidecar, non-fragment file.
+        """
+        skip_suffixes = (
+            ".part", ".part-Frag0", ".ytdl", ".info.json", ".json",
+            ".txt", ".jpg", ".png", ".webp", ".description",
+        )
+        candidates = []
+        for name in os.listdir(work_dir):
+            path = os.path.join(work_dir, name)
+            if not os.path.isfile(path) or name.startswith("."):
+                continue
+            if name.lower().endswith(skip_suffixes):
+                continue
+            try:
+                candidates.append((os.path.getsize(path), path))
+            except OSError:
+                continue
+        if not candidates:
+            return None
+        return max(candidates)[1]
+
+    def _install_yt_dlp_spec(self) -> bool:
+        """Install the master-build spec into this venv, via pip or uv.
+
+        `uv`-created virtualenvs ship without pip, and a bare `uv pip
+        install` would target the wrong interpreter — hence `-m pip`
+        first and `uv pip install --python <this interpreter>` second, so
+        only this venv is ever written to.
+        """
+        commands = [
+            [sys.executable, "-m", "pip", "install", "--upgrade",
+             YTDLP_MASTER_BUILD_SPEC],
+        ]
+        if shutil.which("uv"):
+            commands.append(
+                ["uv", "pip", "install", "--python", sys.executable,
+                 "--upgrade", YTDLP_MASTER_BUILD_SPEC]
+            )
+
+        last_error = ""
+        for cmd in commands:
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True)
+            except Exception as e:
+                last_error = str(e)
+                continue
+            if result.returncode == 0:
+                return True
+            detail = (result.stderr or result.stdout or "").strip()
+            if detail:
+                last_error = detail.splitlines()[-1]
+        if last_error:
+            self.log(f"yt-dlp update failed: {last_error}")
+        return False
+
+    def upgrade_yt_dlp(self) -> bool:
+        """Install the yt-dlp master build into this project's venv.
+
+        Only the venv this process runs in is ever written to — a system
+        Python (no venv) is refused, with the command the user can run
+        themselves instead. Returns True when a new build landed, so the
+        caller retries the download with the fresh extractor.
+        """
+        if not _in_virtualenv():
+            self.log(
+                "Not installing yt-dlp: this interpreter is not a virtualenv. "
+                f"Run it yourself: pip install --upgrade '{YTDLP_MASTER_BUILD_SPEC}'"
+            )
+            return False
+
+        self.log(f"Updating yt-dlp ({YTDLP_MASTER_BUILD_SPEC})...")
+        if not self._install_yt_dlp_spec():
+            return False
+
+        try:
+            import importlib.metadata as metadata
+
+            version = metadata.version("yt-dlp")
+        except Exception:
+            version = "updated"
+        self.log(f"yt-dlp is now {version} — retrying the download")
+        return True
+
+    def _timeday_from_info(self, info: Dict[str, Any], media_file: str) -> str:
+        """YYYY-MM-DD_HH-MM prefix from a video info dict, else the file mtime."""
+        timestamp = info.get("timestamp")
+        if timestamp:
+            return datetime.datetime.fromtimestamp(timestamp).strftime(
+                "%Y-%m-%d_%H-%M"
+            )
+        try:
+            mtime = os.path.getmtime(media_file)
+        except OSError:
+            return ""
+        return datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d_%H-%M")
+
+    def _ytdlp_extra_args(self) -> List[str]:
+        """The user's --ytdlp-args, split into argv (no shell involved)."""
+        if not self.ytdlp_args:
+            return []
+        try:
+            return shlex.split(self.ytdlp_args)
+        except ValueError:
+            return []
+
+    def _ytdlp_player_client_args(
+        self, player_client: Optional[List[str]]
+    ) -> List[str]:
+        """yt-dlp CLI flags pinning a player client, if any.
+
+        The bundled library takes extractor_args; the command-line yt-dlp
+        takes --extractor-args, so the same choice reaches both paths.
+        """
+        if not player_client:
+            return []
+        return [
+            "--extractor-args",
+            "youtube:player_client=" + ",".join(player_client),
+        ]
+
+    def probe_video_info(
+        self,
+        url: str,
+        command: Optional[List[str]] = None,
+        player_client: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Video metadata from an out-of-process yt-dlp, without downloading.
+
+        One `-J` call gives the same info dict the bundled library would
+        return, from the binary that is known to work here — which is the
+        whole point of --ytdlp. `command` overrides the invocation used
+        (`[sys.executable, "-m", "yt_dlp"]` after an upgrade, say).
+        `player_client` pins a yt-dlp player client for this probe.
+        Returns {} when the probe fails; callers fall back to the media
+        file's own name.
+        """
+        if command is not None:
+            argv = list(command)
+        else:
+            binary = self.find_system_ytdlp()
+            if not binary:
+                return {}
+            argv = [binary]
+        try:
+            result = subprocess.run(
+                [
+                    *argv,
+                    "--no-playlist",
+                    "--skip-download",
+                    "--no-progress",
+                    # The same auth/proxy flags the download itself gets,
+                    # so a probe does not fail where the download succeeds.
+                    *self._ytdlp_extra_args(),
+                    *self._ytdlp_player_client_args(player_client),
+                    "-J",
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+            )
+        except Exception:
+            return {}
+        if result.returncode != 0 or not result.stdout.strip():
+            return {}
+        try:
+            info = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return {}
+        return info if isinstance(info, dict) else {}
+
+    def download_with_system_ytdlp(
+        self,
+        url: str,
+        command: Optional[List[str]] = None,
+        player_clients: Optional[List[Optional[List[str]]]] = None,
+    ) -> Optional[Tuple[str, str, str, Dict[str, Any]]]:
+        """Fetch media with an out-of-process yt-dlp into a temp dir.
+
+        Returns (audio_file, work_dir, media_file, info); None when the
+        yt-dlp is missing or the download fails. The work dir is
+        registered so the job can clean it up (unless --ytdlp-keep was
+        given). `info` is the download's own info dict — title, channel,
+        upload date — so the subtitle can be named exactly as the URL
+        path names it.
+
+        `command` is an explicit invocation (e.g.
+        `[sys.executable, "-m", "yt_dlp"]`, which is how the freshly
+        installed yt_dlp build is used after an in-process download
+        failed). It defaults to the yt-dlp binary found on PATH.
+
+        `player_clients` is the ladder of player clients to try, in
+        order; each is tried with the audio-only fallback format before
+        moving on to the next client.
+        """
+        if command is not None:
+            binary, argv = None, list(command)
+        else:
+            binary = self.find_system_ytdlp()
+            if not binary:
+                self.log(
+                    "--ytdlp needs a system yt-dlp: install one (pipx install "
+                    "yt-dlp, or uv pip install yt-dlp) or point PATH at it."
+                )
+                return None
+            argv = [binary]
+
+        if player_clients is None:
+            player_clients = self._player_client_candidates()
+
+        info: Dict[str, Any] = {}
+        for clients in player_clients:
+            info = self.probe_video_info(url, command, clients)
+            if info:
+                break
+
+        title = info.get("title") or "%(title)s"
+        video_id = info.get("id") or "%(id)s"
+
+        work_dir = tempfile.mkdtemp(prefix="wsub-ytdlp-")
+        self._temp_media_dirs.append(work_dir)
+        self.log(f"Downloading with {' '.join(argv)} into {work_dir}")
+
+        # The default format picks the top AV1 tier, which needs a PO
+        # token some networks never get. Only the audio is transcribed
+        # anyway, so one audio-only retry rescues those videos. Explicit
+        # --ytdlp-args are taken at face value and not second-guessed.
+        user_picked_format = self.ytdlp_args and re.search(
+            r"(^|\s)(-f|--format|-S|--format-sort)(=|\s)", self.ytdlp_args
+        )
+
+        media_file = None
+        for clients in player_clients:
+            cmd = [
+                *argv,
+                "--no-playlist",
+                "--no-progress",
+                # The same auth/proxy flags the download itself gets,
+                # so a probe does not fail where the download succeeds.
+                *self._ytdlp_extra_args(),
+                *self._ytdlp_player_client_args(clients),
+                "-o",
+                os.path.join(
+                    work_dir,
+                    f"{self.clean_filename(title)} [{video_id}].%(ext)s",
+                ),
+            ]
+            cmd.append(url)
+
+            attempts = [cmd]
+            if not user_picked_format:
+                attempts.append(
+                    cmd + ["-f", "bestaudio[ext=m4a]/bestaudio/best"]
+                )
+
+            for attempt_index, attempt_cmd in enumerate(attempts):
+                if attempt_index:
+                    self.log(
+                        "First format was rejected — retrying with audio only "
+                        "(the part that gets transcribed)"
+                    )
+                try:
+                    # Inherit stdout/stderr: yt-dlp's own progress output is
+                    # the only useful signal for a long download.
+                    result = subprocess.run(attempt_cmd)
+                except Exception as e:
+                    self.log(f"System yt-dlp could not run: {e}")
+                    return None
+                if result.returncode == 0:
+                    media_file = self._largest_downloaded_file(work_dir)
+                    if media_file:
+                        break
+                elif attempt_index + 1 < len(attempts):
+                    continue
+                else:
+                    self.log(
+                        "System yt-dlp exited with status "
+                        f"{result.returncode}"
+                    )
+            if media_file:
+                break
+
+        if not media_file:
+            self.log("yt-dlp reported success but wrote no media file")
+            return None
+
+        audio_file = self._convert_to_audio(media_file)
+        self.log(f"Downloaded: {os.path.basename(audio_file)}")
+        return audio_file, work_dir, media_file, info
+
+    def _media_source_for(self, task_source: str, is_local: bool, audio_file: str) -> str:
+        """What should be played/streamed for this task.
+
+        A URL normally wins: players resolve the formats, YouTube served
+        the audio we transcribed. After --ytdlp the media is already on
+        disk, so the downloaded file is the reliable one — re-resolving
+        the URL is what made playback fail with HTTP 403.
+        """
+        if is_local:
+            return audio_file
+        prefetched = self._prefetch_for(task_source)
+        if prefetched and os.path.exists(prefetched[0]):
+            return prefetched[0]
+        return task_source
+
+    def _register_prefetch(
+        self,
+        task_source: str,
+        audio_file: str,
+        work_dir: str,
+        info: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Remember a --ytdlp fetch under both spellings of the source.
+
+        The job keeps the URL exactly as given (watch?v=..., youtu.be/...,
+        with or without extra query), so both that string and its
+        canonical form must find the media and its metadata.
+        """
+        keys = {task_source, self.clean_youtube_url(task_source)}
+        for key in keys:
+            self.prefetched_media[key] = (audio_file, work_dir)
+            if info:
+                self.prefetched_meta[key] = dict(info)
+        if info:
+            self.source_info_cache[task_source] = dict(info)
+            # get_source_info() reads the canonical key, so store that too
+            # or the already-fetched info is re-probed over the network.
+            self.source_info_cache[self.clean_youtube_url(task_source)] = dict(info)
+            self.info_cache[self.clean_youtube_url(task_source)] = (
+                info.get("title") or "",
+                info.get("channel") or info.get("uploader") or "",
+            )
+
+    def _register_prefetch_meta(
+        self, task_source: str, info: Dict[str, Any]
+    ) -> None:
+        """Record a metadata-only probe (no media yet)."""
+        for key in {task_source, self.clean_youtube_url(task_source)}:
+            self.prefetched_meta[key] = dict(info)
+        self.source_info_cache[task_source] = dict(info)
+        # get_source_info() reads the canonical key, so store that too
+        # or the already-fetched info is re-probed over the network.
+        self.source_info_cache[self.clean_youtube_url(task_source)] = dict(info)
+        self.info_cache[self.clean_youtube_url(task_source)] = (
+            info.get("title") or "",
+            info.get("channel") or info.get("uploader") or "",
+        )
+
+    def _prefetch_for(self, task_source: str) -> Optional[Tuple[str, str]]:
+        """The --ytdlp entry for a source, tolerant of URL spellings.
+
+        The job keeps the URL exactly as given, the prefetch is keyed by
+        the same string plus its canonical form (watch?v=..., youtu.be/...)
+        so both spellings hit.
+        """
+        entry = self.prefetched_media.get(task_source)
+        if entry:
+            return entry
+        return self.prefetched_media.get(self.clean_youtube_url(task_source))
+
+    def _prefetch_meta_for(self, task_source: str) -> Dict[str, Any]:
+        """The --ytdlp metadata for a source, tolerant of URL spellings."""
+        meta = self.prefetched_meta.get(task_source)
+        if meta:
+            return meta
+        return self.prefetched_meta.get(self.clean_youtube_url(task_source))
+
+    def _prefetched_timeday(self, url: str, audio_file: str) -> str:
+        """YYYY-MM-DD_HH-MM prefix for a --ytdlp task.
+
+        Prefers the video's upload timestamp (already fetched for the
+        title/channel), so the file is named exactly as the plain URL
+        path would name it; falls back to the media's mtime when the
+        info dict has no timestamp.
+        """
+        timestamp = (self.source_info_cache.get(url) or {}).get("timestamp")
+        if timestamp:
+            return datetime.datetime.fromtimestamp(timestamp).strftime(
+                "%Y-%m-%d_%H-%M"
+            )
+        try:
+            mtime = os.path.getmtime(audio_file)
+        except OSError:
+            return ""
+        return datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d_%H-%M")
+
+    def _cleanup_prefetched(self) -> None:
+        """Remove the temp media dirs, unless the media was asked to be kept.
+
+        Both --ytdlp-keep and --video mean "do not delete this": the first
+        keeps the downloaded media, the second keeps the transcribed audio
+        alongside it. Removing the directory anyway would empty the
+        directory the log just said the media was kept in.
+        """
+        for work_dir in self._temp_media_dirs:
+            if self.ytdlp_keep or self.save_video:
+                self.log(f"Keeping media in {work_dir}")
+                continue
+            try:
+                shutil.rmtree(work_dir, ignore_errors=True)
+            except Exception:
+                pass
+        self._temp_media_dirs = []
 
     def log(self, message: str) -> None:
         message_str = str(message)
@@ -1358,132 +1899,195 @@ class WhisperSubs:
         progress_hook.last_percent = -1
 
         try:
-            attempt = 0
             max_attempts = 3
-            fallback_format = None
+            last_client_error: Optional[Exception] = None
+            player_clients = self._player_client_candidates()
 
-            while attempt < max_attempts:
-                attempt += 1
+            for client_index, clients in enumerate(player_clients):
+                player_opts = self._player_client_opts(clients)
+                client_label = ",".join(clients) if clients else "yt-dlp default"
+                attempt = 0
+                fallback_format = None
 
-                try:
-                    # Get video info once
-                    info_opts = self._get_ytdlp_base_opts(skip_download=True)
+                while attempt < max_attempts:
+                    attempt += 1
 
-                    with yt_dlp.YoutubeDL(info_opts) as ydl:
-                        info = ydl.extract_info(clean_url, download=False)
-
-                    if info is None:
-                        self.log(f"Failed to get video info for {clean_url}")
-                        return None
-
-                    # Build filename
-                    timestamp = info.get("timestamp", "")
-                    if timestamp:
-                        date_time = datetime.datetime.fromtimestamp(timestamp)
-                        timeday = date_time.strftime("%Y-%m-%d_%H-%M")
-                    else:
-                        timeday = ""
-
-                    clean_title = self.clean_filename(info.get("title", "unknown"))
-                    # Strip any existing model suffix to avoid duplicate model names
-                    title_without_model = self._strip_model_from_filename(clean_title)
-                    expected_base = (
-                        f"{timeday}_{title_without_model}.{self._safe_model_filename()}"
-                        if timeday
-                        else f"{title_without_model}.{self._safe_model_filename()}"
-                    )
-
-                    # Download with proper template
-                    download_opts = self._get_ytdlp_base_opts(
-                        outtmpl=f"{expected_base}.%(ext)s",
-                        noplaylist=True,
-                        writethumbnail=self.save_thumbnail,
-                        noprogress=False,
-                        retries=5,
-                        continuedl=True,
-                        progress_hooks=[progress_hook],
-                        ignoreerrors=False,
-                        socket_timeout=30,
-                        extractor_retries=3,
-                        fragment_retries=3,
-                        extractor_args={
-                            "youtube": {"player_client": ["android", "web"]}
-                        },
-                        http_chunk_size=10485760,
-                        concurrent_fragment_downloads=5,
-                    )
-
-                    if fallback_format:
-                        download_opts["format"] = fallback_format
-                    elif not self.save_video:
-                        download_opts.update(
-                            {
-                                "format": "bestaudio[ext=m4a]/bestaudio/best",
-                                "postprocessors": [
-                                    {
-                                        "key": "FFmpegExtractAudio",
-                                        "preferredcodec": "m4a",
-                                        "preferredquality": "192",
-                                    }
-                                ],
-                            }
-                        )
-                    else:
-                        download_opts.update(
-                            {
-                                "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-                                "merge_output_format": "mp4",
-                            }
+                    try:
+                        # Get video info once
+                        info_opts = self._get_ytdlp_base_opts(
+                            skip_download=True, **player_opts
                         )
 
-                    self.log(f"Starting download (attempt {attempt}/{max_attempts})...")
-                    with yt_dlp.YoutubeDL(download_opts) as ydl:
-                        ydl.download([clean_url])
+                        with yt_dlp.YoutubeDL(info_opts) as ydl:
+                            info = ydl.extract_info(clean_url, download=False)
 
-                    # Find the downloaded file based on expected name
-                    for ext in [".m4a", ".mp4", ".mp3", ".webm", ".ogg"]:
-                        predicted_path = f"{expected_base}{ext}"
-                        full_path = os.path.join(output_path, predicted_path)
-                        if os.path.exists(full_path):
-                            self.log(f"Successfully downloaded: {full_path}")
-                            return full_path, timeday
+                        if info is None:
+                            self.log(f"Failed to get video info for {clean_url}")
+                            return None
 
-                    self.log(
-                        f"Download completed but expected file not found: {expected_base}"
-                    )
-                    return None
-
-                except Exception as e:
-                    error_str = str(e).lower()
-
-                    if (
-                        "rate" in error_str
-                        or "unavailable" in error_str
-                        or "429" in error_str
-                    ) and attempt < max_attempts:
-                        delay = min(30 * (2**attempt), 3600)
-                        self.log(
-                            f"Rate limited. Retrying in {delay}s... (attempt {attempt}/{max_attempts})"
-                        )
-                        time.sleep(delay)
-                        continue
-                    elif (
-                        "requested format is not available" in error_str
-                        or "format not available" in error_str
-                    ) and attempt < max_attempts:
-                        self.log(
-                            f"Format not available. Trying fallback format... (attempt {attempt}/{max_attempts})"
-                        )
-                        if attempt == 1:
-                            fallback_format = "bestaudio[ext=m4a]/bestaudio/best"
-                        elif attempt == 2:
-                            fallback_format = "bestaudio/best"
+                        # Build filename
+                        timestamp = info.get("timestamp", "")
+                        if timestamp:
+                            date_time = datetime.datetime.fromtimestamp(timestamp)
+                            timeday = date_time.strftime("%Y-%m-%d_%H-%M")
                         else:
-                            fallback_format = "best"
-                        continue
-                    else:
-                        self.log(f"Download failed: {e}")
+                            timeday = ""
+
+                        clean_title = self.clean_filename(info.get("title", "unknown"))
+                        # Strip any existing model suffix to avoid duplicate model names
+                        title_without_model = self._strip_model_from_filename(clean_title)
+                        expected_base = (
+                            f"{timeday}_{title_without_model}.{self._safe_model_filename()}"
+                            if timeday
+                            else f"{title_without_model}.{self._safe_model_filename()}"
+                        )
+
+                        # Download with proper template
+                        download_opts = self._get_ytdlp_base_opts(
+                            outtmpl=f"{expected_base}.%(ext)s",
+                            noplaylist=True,
+                            writethumbnail=self.save_thumbnail,
+                            noprogress=False,
+                            retries=5,
+                            continuedl=True,
+                            progress_hooks=[progress_hook],
+                            ignoreerrors=False,
+                            socket_timeout=30,
+                            extractor_retries=3,
+                            fragment_retries=3,
+                            **player_opts,
+                            http_chunk_size=10485760,
+                            concurrent_fragment_downloads=5,
+                        )
+
+                        if fallback_format:
+                            download_opts["format"] = fallback_format
+                        elif not self.save_video:
+                            download_opts.update(
+                                {
+                                    "format": "bestaudio[ext=m4a]/bestaudio/best",
+                                    "postprocessors": [
+                                        {
+                                            "key": "FFmpegExtractAudio",
+                                            "preferredcodec": "m4a",
+                                            "preferredquality": "192",
+                                        }
+                                    ],
+                                }
+                            )
+                        else:
+                            download_opts.update(
+                                {
+                                    "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                                    "merge_output_format": "mp4",
+                                }
+                            )
+
+                        self.log(
+                            f"Starting download (attempt {attempt}/"
+                            f"{max_attempts}, player client: {client_label})..."
+                        )
+                        with yt_dlp.YoutubeDL(download_opts) as ydl:
+                            ydl.download([clean_url])
+
+                        # Find the downloaded file based on expected name
+                        for ext in [".m4a", ".mp4", ".mp3", ".webm", ".ogg"]:
+                            predicted_path = f"{expected_base}{ext}"
+                            full_path = os.path.join(output_path, predicted_path)
+                            if os.path.exists(full_path):
+                                self.log(f"Successfully downloaded: {full_path}")
+                                return full_path, timeday
+
+                        self.log(
+                            f"Download completed but expected file not found: {expected_base}"
+                        )
                         return None
+
+                    except Exception as e:
+                        error_str = str(e).lower()
+                        if "no browser cookies readable" in error_str:
+                            # A login problem, not an extractor problem:
+                            # rotating clients or rebuilding yt-dlp cannot
+                            # fix a missing cookie jar.
+                            self.log(f"Download failed: {e}")
+                            return None
+                        client_rejected = any(
+                            msg in error_str for msg in YT_PLAYER_CLIENT_ERRORS
+                        )
+                        if client_rejected:
+                            last_client_error = e
+                            # A stale extractor is the usual cause of 403s,
+                            # so refresh yt-dlp from master once and retry
+                            # the download out-of-process with the new build.
+                            if (
+                                self.ytdlp_autoupgrade
+                                and not self._ytdlp_upgraded
+                            ):
+                                # Mark the attempt before installing, not
+                                # after: a failed install must not be
+                                # retried for every remaining client.
+                                self._ytdlp_upgraded = True
+                                if self.upgrade_yt_dlp():
+                                    refreshed = self.download_with_system_ytdlp(
+                                        clean_url,
+                                        command=[sys.executable, "-m", "yt_dlp"],
+                                    )
+                                    if refreshed:
+                                        audio_file, work_dir, _media, media_info = (
+                                            refreshed
+                                        )
+                                        timeday = self._timeday_from_info(
+                                            media_info, audio_file
+                                        )
+                                        self.log(
+                                            "Successfully downloaded: "
+                                            f"{audio_file} (yt-dlp updated in place)"
+                                        )
+                                        return audio_file, timeday
+                        has_next_client = client_index + 1 < len(player_clients)
+
+                        if client_rejected and has_next_client:
+                            self.log(
+                                f"YouTube rejected player client '{client_label}' "
+                                f"({str(e).strip().splitlines()[0][:120]}) — trying the next one"
+                            )
+                            break
+
+                        if (
+                            "rate" in error_str
+                            or "unavailable" in error_str
+                            or "429" in error_str
+                        ) and attempt < max_attempts:
+                            delay = min(30 * (2**attempt), 3600)
+                            self.log(
+                                f"Rate limited. Retrying in {delay}s... (attempt {attempt}/{max_attempts})"
+                            )
+                            time.sleep(delay)
+                            continue
+                        elif (
+                            "requested format is not available" in error_str
+                            or "format not available" in error_str
+                        ) and attempt < max_attempts:
+                            self.log(
+                                f"Format not available. Trying fallback format... (attempt {attempt}/{max_attempts})"
+                            )
+                            if attempt == 1:
+                                fallback_format = "bestaudio[ext=m4a]/bestaudio/best"
+                            elif attempt == 2:
+                                fallback_format = "bestaudio/best"
+                            else:
+                                fallback_format = "best"
+                            continue
+                        else:
+                            self.log(f"Download failed: {e}")
+                            return None
+
+            # Every player client was exhausted without a success.
+            self.log(
+                "Download failed: "
+                f"{last_client_error or 'no YouTube player client worked'}"
+            )
+            return None
 
         finally:
             os.chdir(original_cwd)
@@ -1891,6 +2495,24 @@ class WhisperSubs:
             title, self.channel_name = self.get_video_info(
                 task_source, strict=self.strict_metadata or self.require_titles
             )
+            meta = self._prefetch_meta_for(task_source)
+            if not meta and self.ytdlp and not is_local:
+                # --ytdlp: the metadata probe runs *before* the subtitle
+                # check, because the check names the caption file after
+                # the title — and there is no reason to download a video
+                # that already has captions. It also runs before the
+                # strict guard: the system extractor can succeed where
+                # the bundled library failed, and that is exactly the
+                # case --strict is meant to refuse.
+                meta = self.probe_video_info(task_source)
+                if meta:
+                    self._register_prefetch_meta(task_source, meta)
+            if meta:
+                title = meta.get("title") or title
+                self.channel_name = (
+                    meta.get("channel") or meta.get("uploader") or self.channel_name
+                )
+                self.source_info_cache[task_source] = meta
             if not self.channel_name and not title:
                 self.log(
                     f"Could not determine a channel or title for "
@@ -1944,12 +2566,36 @@ class WhisperSubs:
                     update_task_status(job_id, task_source, "failed")
                     return
             else:
-                result = self.download_audio(task_source, channel_dir)
-                if not result:
-                    self.log(f"Failed to download audio: {task_source}")
-                    update_task_status(job_id, task_source, "failed")
-                    return
-                audio_file, timeday = result
+                prefetched = self._prefetch_for(task_source)
+                if not prefetched and self.ytdlp:
+                    # Nothing fetched yet (no captions, so the video is
+                    # really needed): download it now, with the system
+                    # yt-dlp, into a temp dir.
+                    downloaded = self.download_with_system_ytdlp(task_source)
+                    if not downloaded:
+                        update_task_status(job_id, task_source, "failed")
+                        return
+                    audio_file, work_dir, _media, info = downloaded
+                    self._register_prefetch(
+                        task_source, audio_file, work_dir, info
+                    )
+                    prefetched = (audio_file, work_dir)
+                if prefetched:
+                    # --ytdlp media: transcribe that file instead of
+                    # downloading again with the bundled library.
+                    audio_file, _work_dir = prefetched
+                else:
+                    result = self.download_audio(task_source, channel_dir)
+                    if not result:
+                        self.log(f"Failed to download audio: {task_source}")
+                        update_task_status(job_id, task_source, "failed")
+                        return
+                    audio_file, timeday = result
+                if not timeday:
+                    # Upload date when the video info carries one, else the
+                    # day the media was fetched — same "date_" prefix shape
+                    # the ordinary URL path produces.
+                    timeday = self._prefetched_timeday(task_source, audio_file)
 
             if not audio_file or not os.path.exists(audio_file):
                 self.log(f"Audio file not found: {audio_file}")
@@ -2042,6 +2688,10 @@ class WhisperSubs:
             self.last_srt_file = srt_file
             self.last_unfinished_srt = unfinished_srt
 
+            # What players and the streaming API should open: the local
+            # file for local sources and --ytdlp, the URL otherwise.
+            media_source = self._media_source_for(task_source, is_local, audio_file)
+
             # Callback for real-time subtitle streaming
             if self.on_srt_created:
                 try:
@@ -2053,7 +2703,7 @@ class WhisperSubs:
             mpv_process = None
             if hasattr(self, "run_mpv") and self.run_mpv:
                 mpv_process = self.launch_mpv(
-                    audio_file if is_local else task_source, srt_file, task_source
+                    media_source, srt_file, task_source
                 )
                 # Wait a moment for mpv to start
                 time.sleep(1)
@@ -2105,7 +2755,7 @@ class WhisperSubs:
                 end_time=getattr(self, "end_time", None),
                 mpv_auto=getattr(self, "mpv_auto", False),
                 mpv_socket=self.mpv_socket,
-                media_source=audio_file if is_local else task_source,
+                media_source=media_source,
                 show_segments=getattr(self, "show", False),
                 source_info=source_info,
                 whisperx_vad=getattr(self, "whisperx_vad", True),
@@ -2220,7 +2870,14 @@ class WhisperSubs:
 
         finally:
             if audio_file and not is_local and os.path.exists(audio_file):
-                if not self.save_video:
+                if self.save_video:
+                    self.log(f"Keeping media file: {audio_file}")
+                elif self.ytdlp_keep:
+                    # --ytdlp-keep means keep the download, so the audio
+                    # extracted from it stays next to the media instead
+                    # of leaving an empty kept directory behind.
+                    self.log(f"Keeping media file: {audio_file}")
+                else:
                     try:
                         import audio_cache
 
@@ -2233,24 +2890,24 @@ class WhisperSubs:
                         os.remove(audio_file)
                     except OSError as e:
                         self.log(f"Error removing temp audio: {e}")
-                else:
-                    self.log(f"Keeping media file: {audio_file}")
 
     def launch_mpv(self, audio_file, srt_file, task_source):
-        """Launch mpv with the audio file, subtitles, and --pause flag.
+        """Launch mpv with the media file, subtitles, and --pause flag.
 
         Guarded by mpv_lock so one media source opens one window even
         though both this path and the first-segment hook can fire. The
         player's output goes to <subtitle>.mpv.log and a watcher reports
         when it exits, so a player that dies on a dead URL is not silent.
+
+        The media source is resolved by _media_source_for(): after
+        --ytdlp the file is already on disk, and re-resolving the URL
+        is exactly the HTTP 403 that --ytdlp exists to avoid.
         """
         import mpv_lock
 
         try:
-            # Determine the media source to use - prefer the original source if it's a URL
-            # If it's a local file, use the audio file directly
             is_local = self.is_local_file(task_source)
-            media_source = audio_file if is_local else task_source
+            media_source = self._media_source_for(task_source, is_local, audio_file)
 
             mpv_socket = self.mpv_socket if self.mpv_socket else "/tmp/mpvsocket"
 
@@ -2541,6 +3198,10 @@ class WhisperSubs:
                 update_job(job["id"], {"status": "interrupted"})
             except Exception:
                 pass
+        finally:
+            # --ytdlp media lives in a temp dir; the subtitle is already
+            # filed, so the download is not needed anymore.
+            self._cleanup_prefetched()
 
 
 def read_sources_from_file(filename):
@@ -3620,6 +4281,50 @@ Examples:
         "(overrides browser cookies).",
     )
     advanced_group.add_argument(
+        "--yt-player-client",
+        type=str,
+        default=None,
+        metavar="CLIENTS",
+        help="YouTube player client(s) for yt-dlp, e.g. 'web' or "
+        "'web,mweb'. Leave unset to let yt-dlp choose (recommended: it "
+        "also obtains the proof-of-origin token the media endpoints "
+        "require). Only try this when a download fails with HTTP 403; "
+        "pinning an older client is exactly what provokes those 403s.",
+    )
+    advanced_group.add_argument(
+        "--ytdlp",
+        metavar="URL",
+        default=None,
+        help="Download with the *system* yt-dlp (PATH, plus your own "
+        "yt-dlp config and cookies) into a temp dir, transcribe that "
+        "media, and file the subtitle and wrappers exactly where the URL "
+        "path would put them. Use when the bundled yt-dlp download fails "
+        "(HTTP 403, stale extractor). The temp dir is removed afterwards.",
+    )
+    advanced_group.add_argument(
+        "--ytdlp-args",
+        metavar="ARGS",
+        default=None,
+        help="Extra flags forwarded to the system yt-dlp download, e.g. "
+        "'-f bestaudio[ext=m4a]' or '--cookies-from-browser chrome'.",
+    )
+    advanced_group.add_argument(
+        "--ytdlp-keep",
+        action="store_true",
+        help="Keep the media downloaded by --ytdlp in its temp dir "
+        "instead of deleting it when the job finishes.",
+    )
+    advanced_group.add_argument(
+        "--no-ytdlp-upgrade",
+        action="store_false",
+        dest="ytdlp_autoupgrade",
+        help="Do not install the yt-dlp master build when a download fails "
+        "with a player/extractor error. On by default: YouTube rotates its "
+        "player and tokens faster than tagged releases, so a stale yt-dlp "
+        "shows up as HTTP 403. Only this project's virtualenv is ever "
+        "updated, and only once per run.",
+    )
+    advanced_group.add_argument(
         "--inpaint",
         action="store_true",
         help="After transcribing, re-transcribe the stretches the SRT left "
@@ -4012,6 +4717,11 @@ def main():
                     vad_filter=args.vad_filter,
                     browser=args.browser,
                     cookie_file=args.cookies_file,
+                    yt_player_client=args.yt_player_client,
+                    ytdlp=args.ytdlp,
+                    ytdlp_args=args.ytdlp_args,
+                    ytdlp_keep=args.ytdlp_keep,
+                    ytdlp_autoupgrade=args.ytdlp_autoupgrade,
                     vad_min_silence_duration=args.vad_silence,
                     diarization=args.diarization,
                     min_speakers=args.min_speakers,
@@ -4072,6 +4782,18 @@ def main():
         if args.url_source:
             job_or_source = args.url_source
             print(f"Using URL: {job_or_source}")
+        elif args.ytdlp:
+            if not args.model:
+                parser.error("--ytdlp needs a model, e.g. wsub 6 --ytdlp URL")
+            job_or_source = args.ytdlp
+            print(f"Using yt-dlp URL: {job_or_source}")
+            # The model is a positional here too, so it gets the same
+            # fuzzy resolution as the fast path ("lv3", "medium en").
+            resolved, _candidates = model_resolve.resolve_model(
+                args.model, _get_model().ALL_MODEL_NAMES
+            )
+            if resolved:
+                args.model = resolved
         elif args.file_source:
             if not os.path.exists(args.file_source):
                 parser.error(f"File not found: {args.file_source}")
@@ -4164,6 +4886,7 @@ def main():
             args.url_source,
             args.file_source,
             args.dir_source,
+            args.ytdlp,
         ]
     ):
         parser.error(
@@ -4260,6 +4983,7 @@ def main():
             vad_filter=args.vad_filter,
             browser=args.browser,
             cookie_file=args.cookies_file,
+            yt_player_client=args.yt_player_client,
             vad_min_silence_duration=args.vad_silence,
             diarization=args.diarization,
             min_speakers=args.min_speakers,
@@ -4294,7 +5018,18 @@ def main():
                 else ("pending" if args.playlist else None)
             ),
             playlist_path=args.playlist_file,
+            ytdlp=args.ytdlp,
+            ytdlp_args=args.ytdlp_args,
+            ytdlp_keep=args.ytdlp_keep,
+            ytdlp_autoupgrade=args.ytdlp_autoupgrade,
         )
+
+        if args.ytdlp:
+            # The media itself is fetched inside the job, *after* the
+            # existing-subtitle check: there is no point downloading a
+            # video that already has human captions.
+            job_or_source = args.ytdlp
+
         processor.process(job_or_source)
 
 

@@ -129,10 +129,15 @@ def _to_windows_path(path: str) -> str:
 
 
 def _clean_basename(subtitle_path: str) -> str:
-    name = Path(subtitle_path).stem
-    if name.endswith(".unfinished"):
-        name = name[:-11]
-    return name
+    name = os.path.basename(subtitle_path)
+    # Strip the in-progress marker in either order. The local flow writes
+    # "<base>.unfinished.srt"; the adapter flow writes "<base>.srt.unfinished"
+    # and its caller hands us the symlinked "<base>.srt", which resolve()
+    # follows — so Path.stem() alone can never see the marker there.
+    for suffix in (".unfinished.srt", ".srt.unfinished"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return Path(name).stem
 
 
 def _extract_url_from_html(html_file: str) -> Optional[str]:

@@ -400,6 +400,38 @@ Notes:
 - Regions are sorted and coalesced before use, so overlapping or
   out-of-order output is accepted.
 
+### Speaker diarization
+
+`--diarization` (or `--num-speakers N`) labels each cue with the
+speaker it belongs to, rendered as a `[SPK_1] …` prefix. Two engines are
+available: `pyannote` (default, needs network access on first run) and
+`nemo` (offline once its weights are cached).
+
+```bash
+# Pick an engine and the speaker count
+whisper_subs.py large-v3 clip.mp4 --diarization --num-speakers 2
+whisper_subs.py large-v3 clip.mp4 --diarization --diarize-engine nemo
+```
+
+The pyannote engine uses
+[`pyannote/speaker-diarization-community-1`](https://huggingface.co/pyannote/speaker-diarization-community-1),
+which is a **gated** repository. Accept its licence, and the licence for
+[`pyannote/segmentation`](https://huggingface.co/pyannote/segmentation),
+with the account that owns the token, then put the token in `.env`:
+
+```bash
+# .env
+HF_TOKEN=hf_...
+```
+
+Notes:
+
+- Audio is decoded to 16 kHz mono in-process, so diarization does not
+  depend on the optional `torchcodec` package being installed correctly.
+- A missing token, an unaccepted licence or an unreachable model
+  degrades to *no speaker labels* and keeps transcribing.
+- Every engine emits the same `[SPK_1]`, `[SPK_2]`, … numbering.
+
 ## Installation
 
 ### Base (local faster-whisper)

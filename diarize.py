@@ -21,6 +21,16 @@ import os
 import subprocess
 from typing import Any, List, Optional, Tuple
 
+# The pyannote checkpoints are gated, so the HuggingFace token usually
+# lives in `.env` rather than the caller's environment. Loading it here
+# keeps the token available no matter which module imports `diarize`.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except Exception:  # pragma: no cover - python-dotenv is optional
+    pass
+
 Turn = Tuple[float, float, str]
 
 DEFAULT_ENGINE = "auto"
@@ -146,6 +156,67 @@ def _rewrite_nested_revisions(config: Any) -> Any:
     return config
 
 
+def _load_audio_mono(audio_file: str, sample_rate: int = 16000):
+    """Decode an audio file to mono float32 at `sample_rate`.
+
+    pyannote's own decoder needs torchcodec, which is an optional and
+    frequently broken dependency (its shared libraries do not always match
+    the installed torch). Decoding here keeps the pyannote path working
+    with just PyAV, which faster-whisper already pulls in, and falls back
+    to ffmpeg for anything PyAV cannot open.
+    """
+    import numpy as _np
+
+    try:
+        import av as _av
+
+        with _av.open(audio_file) as container:
+            stream = container.streams.audio[0]
+            resampler = _av.audio.resampler.AudioResampler(
+                format="s16", layout="mono", rate=sample_rate
+            )
+            chunks = []
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    chunks.append(resampled.to_ndarray().reshape(-1))
+            for resampled in resampler.resample(None):
+                chunks.append(resampled.to_ndarray().reshape(-1))
+        if chunks:
+            data = _np.concatenate(chunks).astype(_np.float32) / 32768.0
+            return data, sample_rate
+    except Exception:
+        pass
+
+    # ffmpeg fallback: decode to 16 kHz mono signed 16-bit PCM on stdout.
+    import subprocess as _subprocess
+
+    result = _subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-i", audio_file,
+            "-f", "s16le", "-ac", "1", "-ar", str(sample_rate), "-",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    data = (
+        _np.frombuffer(result.stdout, dtype=_np.int16).astype(_np.float32) / 32768.0
+    )
+    return data, sample_rate
+
+
+def _pyannote_waveform(audio_file: str):
+    """Load audio as the `{waveform, sample_rate}` mapping pyannote wants.
+
+    pyannote 4.x accepts a preloaded waveform, which sidesteps its
+    torchcodec-based file decoding entirely.
+    """
+    import torch as _torch
+
+    data, sample_rate = _load_audio_mono(audio_file)
+    waveform = _torch.from_numpy(data[None, :])
+    return {"waveform": waveform, "sample_rate": sample_rate}
+
+
 def _load_plain_pyannote(auth_token: str, device: str):
     """Load a plain pyannote Pipeline, tolerating API drift across 2.x/3.x/4.x.
 
@@ -168,21 +239,48 @@ def _load_plain_pyannote(auth_token: str, device: str):
     elif "token" in params:
         kwargs["token"] = auth_token
 
-    model = "pyannote/speaker-diarization@2.1"
-    if "revision" in params:
-        # 4.x: the `@2.1` suffix is a revision, not a model name; requesting
-        # it as part of the checkpoint string is rejected outright.
-        model, revision = model.split("@", 1)
-        kwargs["revision"] = revision
+    # `pyannote/speaker-diarization-community-1` is the model WhisperX
+    # itself defaults to. It needs no speechbrain, so it avoids the
+    # pyannote 4.x / speechbrain 1.1.x incompatibility (pyannote passes
+    # `token=` to speechbrain's `from_hparams`, which that release
+    # rejects). The older `pyannote/speaker-diarization@2.1` pipeline
+    # depends on speechbrain embeddings and fails to load there.
+    model = "pyannote/speaker-diarization-community-1"
 
     pipeline = _load_pyannote_from_config(model, auth_token, kwargs, params)
     if pipeline is None:
         raise RuntimeError(
             f"{model} is gated or unavailable; accept the licence at "
-            "https://huggingface.co/pyannote/speaker-diarization and confirm "
-            "the token can read gated repos."
+            "https://huggingface.co/pyannote/speaker-diarization-community-1 "
+            "and confirm the token can read gated repos."
         )
     return pipeline.to(_torch_device(device))
+
+
+def _checkpoint_entry(
+    checkpoint: str,
+    revision: Optional[str],
+    subfolder: Optional[str],
+    token: Optional[str],
+    cache_dir: Optional[str],
+) -> dict:
+    """Build a pyannote checkpoint mapping, omitting unset options.
+
+    pyannote treats a present-but-``None`` ``cache_dir`` as a literal
+    path: ``f"{self.cache_dir}/speechbrain"`` then writes into a
+    ``None/`` directory in the working directory. Leaving the key out
+    lets pyannote apply its own default instead.
+    """
+    entry: dict = {"checkpoint": checkpoint}
+    if revision is not None:
+        entry["revision"] = revision
+    if subfolder:
+        entry["subfolder"] = subfolder
+    if token is not None:
+        entry["token"] = token
+    if cache_dir is not None:
+        entry["cache_dir"] = cache_dir
+    return entry
 
 
 def _expand_model_entries(
@@ -213,13 +311,9 @@ def _expand_model_entries(
                     child, child_revision = child.split("@", 1)
                 if subfolder:
                     child = f"{subfolder.rstrip('/')}/{child.lstrip('/')}"
-                config[key] = {
-                    "checkpoint": model_id,
-                    "revision": child_revision,
-                    "subfolder": child,
-                    "token": token,
-                    "cache_dir": cache_dir,
-                }
+                config[key] = _checkpoint_entry(
+                    model_id, child_revision, child, token, cache_dir
+                )
                 continue
             _expand_model_entries(
                 config[key], model_id, revision, subfolder, token, cache_dir
@@ -233,18 +327,36 @@ def _expand_model_entries(
                     child, child_revision = child.split("@", 1)
                 if subfolder:
                     child = f"{subfolder.rstrip('/')}/{child.lstrip('/')}"
-                config[index] = {
-                    "checkpoint": model_id,
-                    "revision": child_revision,
-                    "subfolder": child,
-                    "token": token,
-                    "cache_dir": cache_dir,
-                }
+                config[index] = _checkpoint_entry(
+                    model_id, child_revision, child, token, cache_dir
+                )
                 continue
             _expand_model_entries(
                 config[index], model_id, revision, subfolder, token, cache_dir
             )
     return config
+
+
+def _pyannote_cache_dir(explicit: Optional[str] = None) -> str:
+    """Directory pyannote may write model artefacts into.
+
+    pyannote's speechbrain wrapper builds its save directory as
+    ``f"{cache_dir}/speechbrain"``. With ``cache_dir=None`` that is the
+    literal relative path ``None/speechbrain``, so the pipeline drops a
+    stray ``None/`` directory in the working directory. Pointing it at
+    the HuggingFace cache keeps those artefacts next to the weights
+    they belong to.
+    """
+    if explicit:
+        return explicit
+    try:
+        from huggingface_hub import constants as hf_constants
+
+        return hf_constants.HF_HUB_CACHE
+    except Exception:
+        return os.path.join(
+            os.path.expanduser("~"), ".cache", "huggingface", "hub"
+        )
 
 
 def _load_pyannote_from_config(
@@ -267,6 +379,8 @@ def _load_pyannote_from_config(
 
     token = kwargs.get("token") or kwargs.get("use_auth_token")
     revision = kwargs.get("revision")
+    cache_dir = _pyannote_cache_dir(kwargs.get("cache_dir"))
+    kwargs = {**kwargs, "cache_dir": cache_dir}
     try:
         config_path = hf_hub_download(
             model,
@@ -290,7 +404,7 @@ def _load_pyannote_from_config(
         revision=revision,
         subfolder=kwargs.get("subfolder"),
         token=token,
-        cache_dir=kwargs.get("cache_dir"),
+        cache_dir=cache_dir,
     )
     _rewrite_nested_revisions(config)
 
@@ -428,13 +542,14 @@ def diarize_pyannote(
                 max_speakers=max_speakers,
             )
         else:
-            # Plain pyannote: `apply` takes the audio file directly and the
-            # speaker bounds as call keywords. Passing them inside the audio
-            # mapping (or decoding via whisperx.audio) would silently ignore
-            # the bounds and break pyannote-only installs.
+            # Plain pyannote: the speaker bounds are call keywords, not
+            # entries in the audio mapping — pyannote 4.x ignores them
+            # there. The waveform is preloaded because pyannote's own file
+            # decoding needs torchcodec, which is optional and often
+            # broken.
             pipeline = _load_plain_pyannote(auth_token, device)
             diarization = pipeline(
-                audio_file,
+                _pyannote_waveform(audio_file),
                 num_speakers=num_speakers,
                 min_speakers=min_speakers,
                 max_speakers=max_speakers,
@@ -444,7 +559,26 @@ def diarize_pyannote(
         return []
 
     turns: List[Turn] = list(_iter_turns(diarization))
-    return _normalise_turns(turns)
+    return _normalise_turns(_relabel_speakers(turns))
+
+
+def _relabel_speakers(turns: List[Turn]) -> List[Turn]:
+    """Map engine-specific speaker labels onto the `SPK_N` convention.
+
+    pyannote labels speakers `SPEAKER_00`, `SPEAKER_01`, ... while NeMo
+    uses its own ids; the subtitle pass renders both as a `[SPK_N]`
+    prefix, so the labels are renumbered here once, in order of first
+    appearance, and every engine produces the same output.
+    """
+    mapping: dict = {}
+    relabelled: List[Turn] = []
+    for start, end, speaker in turns:
+        label = mapping.get(speaker)
+        if label is None:
+            label = _speaker_id(len(mapping))
+            mapping[speaker] = label
+        relabelled.append((start, end, label))
+    return relabelled
 
 
 def diarize_nemo(

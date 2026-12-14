@@ -103,6 +103,7 @@ class WhisperXAdapter(TranscriptionAdapter):
         # The wav2vec2 alignment heads are per-language, so the model must
         # be tagged with the detected language — a bare align() silently
         # misaligns ja/en mixes. Char alignments are off; words suffice.
+        aligned = True
         try:
             align_model, align_metadata = whisperx.load_align_model(
                 language_code=detected_lang, device=_device,
@@ -112,8 +113,11 @@ class WhisperXAdapter(TranscriptionAdapter):
                 _device, return_char_alignments=False,
             )
         except Exception as e:
+            # Keep the segment-level result: `assign_word_speakers` also
+            # works on segments without aligned words, so diarization can
+            # still run below.
             write(f"Alignment unavailable ({e}), using segment-level output")
-            return _segments_from_result(result, detected_lang, diarize=False)
+            aligned = False
 
         # Diarization after alignment so words carry speaker labels.
         # whisperx >= 3.3.4 moved DiarizationPipeline to whisperx.diarize;
@@ -125,10 +129,17 @@ class WhisperXAdapter(TranscriptionAdapter):
             else:
                 try:
                     write("Running pyannote diarization...")
-                    diarize_cls = getattr(
-                        whisperx, "diarize", whisperx
-                    ).DiarizationPipeline
-                    diarize_model = diarize_cls(token=_hf_token, device=_device)
+                    # whisperx >= 3.3.4 moved DiarizationPipeline to the
+                    # `whisperx.diarize` submodule, which is not exposed as an
+                    # attribute of the package after `import whisperx`. Import
+                    # it explicitly; older releases expose it at top level.
+                    try:
+                        from whisperx.diarize import DiarizationPipeline
+                    except ImportError:
+                        DiarizationPipeline = whisperx.DiarizationPipeline
+                    diarize_model = DiarizationPipeline(
+                        token=_hf_token, device=_device
+                    )
                     diarize_segments = diarize_model(
                         audio,
                         num_speakers=num_speakers,
@@ -140,6 +151,13 @@ class WhisperXAdapter(TranscriptionAdapter):
                     )
                 except Exception as e:
                     write(f"Diarization failed ({e}), continuing without speakers")
+
+        # Without alignment there are no per-word entries, so the
+        # word-level cue builder below would produce nothing. Fall back to
+        # the segment-level builder, which reads the speaker labels that
+        # `assign_word_speakers` attached.
+        if not aligned:
+            return _segments_from_result(result, detected_lang, diarize=diarize)
 
         # Build cues: one per speaker turn, low-confidence words dropped.
         #

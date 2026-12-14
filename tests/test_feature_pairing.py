@@ -232,6 +232,114 @@ def test_vad_engine_env_fallback():
     print("  [PASS] WHISPERSUBS_VAD env selects the engine")
 
 
+def test_pyannote_nested_revision_rewrite():
+    """Nested `repo@revision` config entries must become dict form.
+
+    pyannote 4.x rejects any checkpoint string containing `@` ("Revisions
+    must be passed with `revision` keyword argument"), but the published
+    `pyannote/speaker-diarization` config still references
+    `segmentation: pyannote/segmentation@2022.07`. Rewriting those into
+    `{"checkpoint": ..., "revision": ...}` lets pyannote accept them.
+    """
+    from diarize import _rewrite_nested_revisions
+
+    config = {
+        "pipeline": {
+            "params": {
+                "embedding": "speechbrain/spkrec-ecapa-voxceleb",
+                "segmentation": "pyannote/segmentation@2022.07",
+            }
+        },
+        "items": ["pyannote/segmentation@2022.07", "plain-model"],
+        "count": 3,
+    }
+    rewritten = _rewrite_nested_revisions(config)
+
+    segmentation = rewritten["pipeline"]["params"]["segmentation"]
+    assert segmentation == {
+        "checkpoint": "pyannote/segmentation",
+        "revision": "2022.07",
+    }, segmentation
+
+    # Strings without a revision, and non-strings, must be left alone.
+    assert rewritten["pipeline"]["params"]["embedding"] == (
+        "speechbrain/spkrec-ecapa-voxceleb"
+    )
+    assert rewritten["items"][0] == {
+        "checkpoint": "pyannote/segmentation",
+        "revision": "2022.07",
+    }
+    assert rewritten["items"][1] == "plain-model"
+    assert rewritten["count"] == 3
+    print("  [PASS] nested repo@revision entries rewritten to dict form")
+
+
+def test_pyannote_revision_error_is_not_raised():
+    """The pyannote loader must not trip pyannote 4.x's `@` rejection.
+
+    Regression: `Pipeline.from_pretrained` raised
+    "Revisions must be passed with `revision` keyword argument" because
+    the pipeline config's nested `segmentation@2022.07` reference reached
+    `Model.from_pretrained` unchanged.
+    """
+    import inspect
+
+    from diarize import _load_pyannote_from_config, _load_plain_pyannote
+
+    pyannote = pytest_importorskip_pyannote()
+    if pyannote is None:
+        return
+
+    params = inspect.signature(pyannote.Pipeline.from_pretrained).parameters
+    kwargs = {}
+    if "use_auth_token" in params:
+        kwargs["use_auth_token"] = "test-token"
+    elif "token" in params:
+        kwargs["token"] = "test-token"
+
+    # `from_pretrained` is called with a rewritten config dict, so the
+    # rejection cannot be triggered by a nested `@` reference.
+    seen = {}
+
+    def fake_from_pretrained(checkpoint, **kw):
+        seen["checkpoint"] = checkpoint
+        seen["kwargs"] = kw
+        return "pipeline"
+
+    original = pyannote.Pipeline.from_pretrained
+    try:
+        pyannote.Pipeline.from_pretrained = staticmethod(fake_from_pretrained)
+        result = _load_pyannote_from_config(
+            "pyannote/speaker-diarization", "test-token", kwargs, params
+        )
+    finally:
+        pyannote.Pipeline.from_pretrained = original
+
+    assert result == "pipeline", result
+    checkpoint = seen["checkpoint"]
+    if isinstance(checkpoint, dict):
+        segmentation = checkpoint["pipeline"]["params"].get("segmentation")
+        if isinstance(segmentation, dict):
+            assert "@" not in segmentation["checkpoint"], segmentation
+            assert segmentation["revision"], segmentation
+    else:
+        # The loader fell back to pyannote's own path (no config rewrite).
+        assert "@" not in str(checkpoint), checkpoint
+    print("  [PASS] pyannote loader avoids the `@` revision rejection")
+
+
+def pytest_importorskip_pyannote():
+    """Return the pyannote.audio module, or skip the test if absent."""
+    try:
+        from pyannote.audio import Pipeline
+        import pyannote.audio as pyannote
+    except Exception:
+        print("  [SKIP] pyannote not installed")
+        return None
+    pyannote.Pipeline = Pipeline
+    return pyannote
+
+
 def test_diarize_engine_accepted_by_process_create():
     """process_create/transcribe_audio must accept and forward the engine
     params, or --diarize-engine and --vad-engine would vanish silently."""
@@ -1510,6 +1618,8 @@ def main():
         test_vad_param_parsing,
         test_vad_engine_env_fallback,
         test_diarize_engine_accepted_by_process_create,
+        test_pyannote_nested_revision_rewrite,
+        test_pyannote_revision_error_is_not_raised,
         test_vad_cli_flags_parse,
         test_vad_defaults_off,
         test_inpaint_flags_exist_and_default_off,

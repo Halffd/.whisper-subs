@@ -107,6 +107,41 @@ def diarize(
     )
 
 
+def _rewrite_nested_revisions(config: Any) -> Any:
+    """Rewrite nested ``repo@revision`` strings into pyannote 4.x dict form.
+
+    pyannote 4.x rejects any checkpoint string containing ``@`` with
+    "Revisions must be passed with `revision` keyword argument". Its own
+    ``expand_subfolders`` helper converts ``$model/subfolder@rev`` entries
+    into ``{"checkpoint": ..., "revision": ...}`` dictionaries, but plain
+    ``repo@revision`` strings were never migrated: the published
+    ``pyannote/speaker-diarization`` config still references
+    ``segmentation: pyannote/segmentation@2022.07``, which reaches
+    ``Model.from_pretrained`` and raises.
+
+    Rewriting those strings into the same dictionary form lets the revision
+    travel as a separate argument, which every pyannote version that
+    supports ``revision`` accepts. Configs without ``@`` are untouched.
+    """
+    if isinstance(config, dict):
+        for key, value in list(config.items()):
+            if isinstance(value, str) and "@" in value:
+                checkpoint, _, revision = value.partition("@")
+                if checkpoint and revision:
+                    config[key] = {"checkpoint": checkpoint, "revision": revision}
+                    continue
+            _rewrite_nested_revisions(value)
+    elif isinstance(config, list):
+        for index, value in enumerate(config):
+            if isinstance(value, str) and "@" in value:
+                checkpoint, _, revision = value.partition("@")
+                if checkpoint and revision:
+                    config[index] = {"checkpoint": checkpoint, "revision": revision}
+                    continue
+            _rewrite_nested_revisions(value)
+    return config
+
+
 def _load_plain_pyannote(auth_token: str, device: str):
     """Load a plain pyannote Pipeline, tolerating API drift across 2.x/3.x/4.x.
 
@@ -115,6 +150,10 @@ def _load_plain_pyannote(auth_token: str, device: str):
     passed with `revision` keyword argument". Probing the signature and
     passing only accepted kwargs keeps the fallback working on every pinned
     or unpinned install instead of relocating the crash.
+
+    The pipeline config is fetched and rewritten locally so that nested
+    ``repo@revision`` references (e.g. ``pyannote/segmentation@2022.07``)
+    survive pyannote 4.x's blanket rejection of ``@`` in checkpoint strings.
     """
     from pyannote.audio import Pipeline as _Pipeline
 
@@ -132,7 +171,7 @@ def _load_plain_pyannote(auth_token: str, device: str):
         model, revision = model.split("@", 1)
         kwargs["revision"] = revision
 
-    pipeline = _Pipeline.from_pretrained(model, **kwargs)
+    pipeline = _load_pyannote_from_config(model, auth_token, kwargs, params)
     if pipeline is None:
         raise RuntimeError(
             f"{model} is gated or unavailable; accept the licence at "
@@ -140,6 +179,86 @@ def _load_plain_pyannote(auth_token: str, device: str):
             "the token can read gated repos."
         )
     return pipeline.to(_torch_device(device))
+
+
+def _load_pyannote_from_config(
+    model: str, auth_token: str, kwargs: dict, params: Any
+):
+    """Load a pyannote pipeline, rewriting nested `@revision` references.
+
+    `Pipeline.from_pretrained` accepts a config *dictionary* as its
+    checkpoint. Passing one lets us normalise nested `repo@revision`
+    strings before pyannote 4.x rejects them, without patching the
+    installed package.
+    """
+    from pyannote.audio import Pipeline as _Pipeline
+
+    try:
+        import yaml
+        from huggingface_hub import hf_hub_download
+    except Exception:
+        return _Pipeline.from_pretrained(model, **kwargs)
+
+    try:
+        config_path = hf_hub_download(
+            model,
+            "config.yaml",
+            token=kwargs.get("token") or kwargs.get("use_auth_token"),
+            revision=kwargs.get("revision"),
+        )
+    except Exception:
+        # Fall back to pyannote's own loader (e.g. a local checkpoint dir).
+        return _Pipeline.from_pretrained(model, **kwargs)
+
+    with open(config_path, "r", encoding="utf-8") as handle:
+        config = yaml.safe_load(handle)
+
+    _rewrite_nested_revisions(config)
+
+    # A config dict cannot carry `revision`/`subfolder` alongside itself.
+    pipeline_kwargs = {
+        key: value
+        for key, value in kwargs.items()
+        if key not in ("revision", "subfolder")
+    }
+    return _Pipeline.from_pretrained(config, **pipeline_kwargs)
+
+
+def _load_whisperx_diarization_pipeline(
+    pipeline_cls: Any, auth_token: str, device: str
+):
+    """Build a WhisperX `DiarizationPipeline` with a 4.x-safe config.
+
+    WhisperX's own constructor hardcodes `Pipeline.from_pretrained(model,
+    token=...)`, so it cannot pass a `revision` and cannot normalise nested
+    `repo@revision` references. When the installed pyannote rejects `@`
+    we build the inner pyannote pipeline from a rewritten config and hand
+    it to WhisperX's wrapper, preserving WhisperX's DataFrame interface.
+    """
+    from pyannote.audio import Pipeline as _Pipeline
+
+    params = inspect.signature(_Pipeline.from_pretrained).parameters
+    kwargs: dict = {}
+    if "use_auth_token" in params:
+        kwargs["use_auth_token"] = auth_token
+    elif "token" in params:
+        kwargs["token"] = auth_token
+
+    model = "pyannote/speaker-diarization-community-1"
+
+    # Fetch and normalise the config; a rewritten config dict is what lets
+    # pyannote 4.x accept the nested `pyannote/segmentation@2022.07`
+    # reference found in the published pipeline configs.
+    inner = _load_pyannote_from_config(model, auth_token, kwargs, params)
+    if inner is None:
+        raise RuntimeError(f"{model} is gated or unavailable for this token")
+
+    # WhisperX wraps the pyannote pipeline and exposes the DataFrame-based
+    # interface the caller expects; swap in our already-loaded pipeline so
+    # the wrapper's constructor does not load a second, incompatible one.
+    wrapper = pipeline_cls.__new__(pipeline_cls)
+    wrapper.model = inner.to(_torch_device(device))
+    return wrapper
 
 
 def _iter_turns(diarization: Any):
@@ -210,33 +329,37 @@ def diarize_pyannote(
 
     try:
         # WhisperX ships the tuned pyannote pipeline; use it when present,
-        # otherwise fall back to a plain pyannote Pipeline.
+        # otherwise fall back to a plain pyannote Pipeline. Both go through
+        # the same config-loading path so nested `repo@revision` references
+        # are rewritten before pyannote 4.x rejects them.
         try:
             from whisperx.diarize import DiarizationPipeline
 
-            pipeline = DiarizationPipeline(
-                token=auth_token,
-                device=_torch_device(device),
+            pipeline = _load_whisperx_diarization_pipeline(
+                DiarizationPipeline, auth_token, device
             )
         except Exception:
+            pipeline = None
+
+        if pipeline is not None:
+            diarization = pipeline(
+                audio_file,
+                num_speakers=num_speakers,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+            )
+        else:
+            # Plain pyannote: `apply` takes the audio file directly and the
+            # speaker bounds as call keywords. Passing them inside the audio
+            # mapping (or decoding via whisperx.audio) would silently ignore
+            # the bounds and break pyannote-only installs.
             pipeline = _load_plain_pyannote(auth_token, device)
-
-        import numpy as _np
-        import torch as _torch
-
-        from whisperx.audio import SAMPLE_RATE as _SR, load_audio as _load_audio
-
-        audio = _load_audio(audio_file)
-        waveform = _torch.from_numpy(audio[None, :])
-        diarization = pipeline(
-            {
-                "waveform": waveform,
-                "sample_rate": _SR,
-                "num_speakers": num_speakers,
-                "min_speakers": min_speakers,
-                "max_speakers": max_speakers,
-            }
-        )
+            diarization = pipeline(
+                audio_file,
+                num_speakers=num_speakers,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+            )
     except Exception as e:
         write(f"pyannote diarization failed ({e}), continuing without speakers")
         return []

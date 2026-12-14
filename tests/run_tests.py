@@ -4323,6 +4323,136 @@ class TestRunner:
         except Exception as e:
             self._record("WhisperX furigana pipeline", "FAIL", str(e))
 
+        # --- whisperx adapter: diarize module import + alignment fallback ---
+        # The real whisperx package does NOT expose `whisperx.diarize` or
+        # `whisperx.DiarizationPipeline` as attributes after `import
+        # whisperx`; the pipeline lives in the `whisperx.diarize` submodule.
+        # Looking the class up as a package attribute therefore raises
+        # AttributeError, which used to be swallowed and silently skipped
+        # diarization.
+        try:
+            import types as _types_c
+
+            import adapters.whisperx_adapter as _wx_ad
+
+            saved_wx2 = sys.modules.get("whisperx")
+            saved_wx2_diarize = sys.modules.get("whisperx.diarize")
+            saved_torch2 = sys.modules.get("torch")
+
+            # A package whose `diarize` submodule is NOT an attribute.
+            fake_pkg = _types_c.ModuleType("whisperx")
+
+            def _load_model2(model_name, device, compute_type=None, **kw):
+                class _ASR2:
+                    def transcribe(self, audio, batch_size=16, language=None):
+                        return {
+                            "language": "en",
+                            "segments": [
+                                {"start": 0.0, "end": 2.0, "text": "hello there"},
+                            ],
+                        }
+
+                return _ASR2()
+
+            fake_pkg.load_model = _load_model2
+            fake_pkg.load_audio = lambda path: _np.zeros(
+                16000 * 5, dtype=_np.float32
+            )
+
+            def _boom_align(*a, **kw):
+                raise RuntimeError("no align model")
+
+            fake_pkg.load_align_model = _boom_align
+            fake_pkg.assign_word_speakers = lambda diar, result: {
+                **result,
+                "segments": [
+                    {**seg, "speaker": "SPK_1"} for seg in result["segments"]
+                ],
+            }
+
+            diarize_mod2 = _types_c.ModuleType("whisperx.diarize")
+            calls2 = []
+
+            class _FakeDiarizationPipeline2:
+                def __init__(self, model_name=None, token=None, device="cpu",
+                             cache_dir=None):
+                    calls2.append({"token": token, "device": device})
+
+                def __call__(self, audio, num_speakers=None, min_speakers=None,
+                             max_speakers=None, **kw):
+                    return [{"speaker": "SPK_1", "start": 0.0, "end": 5.0}]
+
+            diarize_mod2.DiarizationPipeline = _FakeDiarizationPipeline2
+            sys.modules["whisperx"] = fake_pkg
+            sys.modules["whisperx.diarize"] = diarize_mod2
+
+            fake_torch2 = _types_c.ModuleType("torch")
+
+            class _FakeTensor2:
+                def __init__(self, arr):
+                    self._arr = arr
+
+                def unsqueeze(self, dim):
+                    return self
+
+            fake_torch2.from_numpy = lambda arr: _FakeTensor2(arr)
+            fake_torch2.cuda = _types_c.SimpleNamespace(
+                is_available=lambda: False
+            )
+            sys.modules["torch"] = fake_torch2
+
+            saved_ctx2 = _model_wx._context
+            _model_wx._context = None
+            try:
+                adapter2 = _WXCls()
+                segs2, info2 = adapter2.transcribe(
+                    audio_file="/nonexistent.wav",
+                    model="large-v3",
+                    language="en",
+                    write=lambda m: None,
+                    device="cpu",
+                    vad=False,
+                    diarize=True,
+                    hf_token="test-token",
+                )
+                # The diarizer must have been reached through the explicit
+                # `whisperx.diarize` submodule import.
+                assert calls2, "diarization never invoked"
+                assert calls2[0]["token"] == "test-token", calls2
+                # Alignment failed, so the segment-level fallback ran; the
+                # speaker label must survive into the cue.
+                assert segs2, "no cues produced"
+                assert segs2[0].speaker == "SPK_1", segs2[0]
+                assert segs2[0].text.startswith("[SPK_1]"), segs2[0].text
+            finally:
+                _model_wx._context = saved_ctx2
+                if saved_wx2 is not None:
+                    sys.modules["whisperx"] = saved_wx2
+                else:
+                    sys.modules.pop("whisperx", None)
+                if saved_wx2_diarize is not None:
+                    sys.modules["whisperx.diarize"] = saved_wx2_diarize
+                else:
+                    sys.modules.pop("whisperx.diarize", None)
+                if saved_torch2 is not None:
+                    sys.modules["torch"] = saved_torch2
+                else:
+                    sys.modules.pop("torch", None)
+
+            self._record(
+                "WhisperX diarize submodule import",
+                "PASS",
+                "pipeline found without a package attribute; "
+                "alignment fallback keeps speakers",
+            )
+        except Exception as e:
+            import traceback as _tb_c
+
+            self._record(
+                "WhisperX diarize submodule import", "FAIL", str(e)
+            )
+            _tb_c.print_exc()
+
         # --- whisper.cpp adapter: parses the on-disk SRT, not stdout ---
         try:
             import os as _os_c
@@ -4367,6 +4497,17 @@ class TestRunner:
                         "SRT\n"
                     )
                 _os_c.chmod(shim, _os_c.stat(shim).st_mode | _stat_c.S_IEXEC)
+
+                # The adapter auto-downloads a missing ggml model before it
+                # gives up. Shadow curl with a failing stub so the
+                # "missing model" assertion below does not depend on the
+                # network (and does not pull a ~1.5 GB file).
+                curl_stub = _os_c.path.join(bin_dir, "curl")
+                with open(curl_stub, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\nexit 22\n")
+                _os_c.chmod(
+                    curl_stub, _os_c.stat(curl_stub).st_mode | _stat_c.S_IEXEC
+                )
 
                 # A ggml model file must exist or the adapter refuses to run.
                 models_dir = _os_c.path.join(tmp, "models")

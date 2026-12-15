@@ -65,15 +65,37 @@ class WhisperXAdapter(TranscriptionAdapter):
         # silero/pyannote path when no custom engine is requested.
         use_vad = kwargs.get("vad", True)
         vad_engine = kwargs.get("vad_engine")
+        vad_model = kwargs.get("vad_model")
         vad_model_obj = None
-        if use_vad and vad_engine and vad_engine not in ("silero", "pyannote"):
+
+        # A named VAD model that is itself an engine name selects the
+        # engine: "name one VAD model" can mean "use this engine". A
+        # model that is a checkpoint (a pyannote repo id) does not, and
+        # is forwarded to the engine instead.
+        if use_vad and vad_model:
+            try:
+                import vad as _vad_mod
+
+                if vad_model.strip().lower() in _vad_mod._engine_names():
+                    vad_engine = vad_model.strip().lower()
+            except Exception:
+                pass
+
+        if use_vad and vad_engine and (
+            vad_engine not in ("silero", "pyannote")
+            # A checkpoint only pyannote understands cannot be handed to
+            # WhisperX's built-in VAD, which takes no checkpoint. The
+            # project's own pyannote engine can load it, so the wrapper
+            # is built even for pyannote when a checkpoint is named.
+            or (vad_engine == "pyannote" and vad_model)
+        ):
             try:
                 import vad as _vad_mod
 
                 vad_model_obj = _vad_mod.build_whisperx_vad(
                     audio_file, vad_engine,
                     params=kwargs.get("vad_params_extra"),
-                    model=kwargs.get("vad_model"),
+                    model=vad_model,
                     write=write,
                 )
                 if vad_model_obj is None:

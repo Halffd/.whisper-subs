@@ -482,14 +482,25 @@ whisper_subs.py large-v3 \
 | Stage | Flag | Model type | Default |
 |---|---|---|---|
 | ASR | the positional model, or `--model` | `faster-whisper`, `whispercpp`, `sherpa`, `groq`, … | `large-v3` |
-| VAD | `--vad-model` | `silero`, `pyannote`, `webrtc` | off |
+| VAD | `--vad-model` | an engine name or a pyannote checkpoint | off |
 | Diarization | `--diarize-model` | a pyannote or NeMo checkpoint | off |
 | Sound events | `--sound-model` | a sherpa-onnx audio-tagging model | off |
 | Punctuation | `--punctuation-model` | a sherpa punctuation model | off |
 
 A stage with no model named is skipped, so nothing extra is downloaded or
 run. The punctuation stage, for instance, only does its work when you
-name a model for it.
+name a model for it. Naming a model also *turns the stage on*: the sound
+stage runs when you name a sound model, whether or not the default
+tagging model happens to be installed. If the model you named is not
+available, the stage says so and the transcription still completes.
+
+The VAD stage has two kinds of name, and it keeps them apart. An engine
+name — `silero`, `webrtc`, `pyannote` — selects the engine. A checkpoint
+— a pyannote repo id — is handed to the engine that understands one, and
+`pyannote` is the only engine that does. So `--vad-model silero` runs
+silero, and `--vad-model pyannote/segmentation-3.0` runs pyannote with
+that checkpoint. `--vad-engine` still chooses the engine when you want
+to name it separately.
 
 The `--model` flag is repeatable and each value may itself hold a
 comma-separated list, so the models can also be given without the

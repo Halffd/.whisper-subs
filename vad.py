@@ -36,6 +36,11 @@ def list_engines() -> List[str]:
     return sorted(set(ENGINES) | set(_REGISTRY.keys()))
 
 
+def _engine_names() -> set:
+    """The names that select an engine rather than a checkpoint."""
+    return set(ENGINES) | set(_REGISTRY.keys())
+
+
 _REGISTRY: Dict[str, Callable[..., List[Region]]] = {}
 
 
@@ -56,11 +61,23 @@ def resolve(
     aborting the transcription: VAD is an optimization, and a missing
     optional dependency must not cost the user the subtitles.
 
-    `model` names the checkpoint the engine loads. Only pyannote takes
-    one today; the others ignore it.
+    `model` names the engine's checkpoint. Only pyannote takes one
+    today; the other engines ignore it. A `model` that names a known
+    engine ("silero", "webrtc", ...) is taken as the engine instead, so
+    that "name one VAD model" can mean "use this engine" without the
+    caller having to know that the engines and the checkpoints are
+    different namespaces.
     """
     wanted = (requested or os.environ.get("WHISPERSUBS_VAD") or DEFAULT_ENGINE)
     wanted = wanted.strip().lower() or DEFAULT_ENGINE
+
+    # A model that names a known engine is an engine choice, not a
+    # checkpoint. Forwarding "silero" as a checkpoint to an engine that
+    # takes no checkpoint is a TypeError, not a working VAD.
+    checkpoint = model
+    if checkpoint and checkpoint.strip().lower() in _engine_names():
+        wanted = checkpoint.strip().lower()
+        checkpoint = None
 
     if wanted in _REGISTRY:
         fn = _REGISTRY[wanted]
@@ -81,8 +98,10 @@ def resolve(
     extra = dict(params or {})
     if not extra and os.environ.get("WHISPERSUBS_VAD_PARAMS"):
         extra = _parse_params(os.environ["WHISPERSUBS_VAD_PARAMS"])
-    if model:
-        extra["model"] = model
+    # Only pyannote takes a checkpoint. The other engines take no extra
+    # keyword at all, so forwarding one would raise a TypeError.
+    if checkpoint and wanted == "pyannote":
+        extra["model"] = checkpoint
     if extra:
         return functools_partial(fn, **extra)
     return fn

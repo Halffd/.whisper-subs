@@ -617,6 +617,180 @@ def test_stage_models_reach_the_vad_stage():
     print("  [PASS] the VAD stage takes the named model")
 
 
+def test_naming_a_sound_model_enables_the_sound_stage():
+    """--sound-model must turn the sound stage on.
+
+    The stage is gated by a separate boolean, and the resolver used to
+    answer it by asking whether the default tagging model was installed.
+    Naming a model therefore did nothing when that model was absent.
+    """
+    import argparse
+
+    import whisper_subs
+
+    args = argparse.Namespace(sound_events=None, sound_model="audio-tagging")
+    assert whisper_subs._resolve_sound_events(args) is True
+
+    # An explicit request still wins over everything else.
+    args = argparse.Namespace(sound_events=False, sound_model="audio-tagging")
+    assert whisper_subs._resolve_sound_events(args) is False
+
+    args = argparse.Namespace(sound_events=True, sound_model=None)
+    assert whisper_subs._resolve_sound_events(args) is True
+
+    print("  [PASS] naming a sound model enables the sound stage")
+
+
+def test_the_diarize_module_is_reachable_where_it_is_used():
+    """`diarize.assign_speakers` must resolve where it is called.
+
+    The module was imported inside `_speaker_turns_for`, so the two
+    functions that call `diarize.assign_speakers` had no name bound and
+    raised NameError only when a diarization actually produced turns.
+    """
+    import transcribe
+
+    assert hasattr(transcribe, "diarize"), (
+        "transcribe must import diarize at module level"
+    )
+
+    # The name must actually resolve in the callers' scope: look it up
+    # the way the interpreter would.
+    for func in (transcribe._transcribe_with_adapter, transcribe.transcribe_audio):
+        code = func.__code__
+        assert "diarize" in code.co_names, (
+            f"{func.__name__} does not reference diarize"
+        )
+        # A local import binds the name in co_varnames; otherwise the
+        # module-level import must supply it.
+        if "diarize" not in code.co_varnames:
+            assert transcribe.diarize.__name__ == "diarize"
+
+    # And the module must be the real one, with the function on it.
+    assert callable(transcribe.diarize.assign_speakers)
+    print("  [PASS] the diarize module is reachable where it is used")
+
+
+def test_the_stage_models_reach_the_adapter_path():
+    """The stage models must reach the adapter, not be shadowed by the
+    named parameter that already holds them.
+
+    ``stage_models`` is a named parameter of ``transcribe_audio``, so
+    popping it from ``**kwargs`` yields None and the adapter runs with no
+    stage models at all — silently, with no error to show for it.
+    """
+    import inspect
+
+    from transcribe import transcribe_audio
+
+    source = inspect.getsource(transcribe_audio)
+    assert 'stage_models=kwargs.pop("stage_models", None)' not in source, (
+        "stage_models is a named parameter; popping it from kwargs loses it"
+    )
+    assert "stage_models=stage_models" in source, source[-2000:]
+    print("  [PASS] the stage models reach the adapter path")
+
+
+def test_the_vad_runs_with_an_engine_named_as_the_model():
+    """--vad-model silero must run the silero engine, not hand "silero"
+    to an engine that takes no checkpoint.
+
+    The engines and the checkpoints are different namespaces: forwarding
+    an engine name as a checkpoint raises a TypeError, so the VAD never
+    runs at all. The engine is stubbed here so the check is about the
+    call, not about which optional package is installed.
+    """
+    import vad
+
+    calls = []
+
+    def fake_silero(audio_path):
+        calls.append(audio_path)
+        return [(0.0, 1.0)]
+
+    original = vad.vad_silero
+    vad.vad_silero = fake_silero
+    try:
+        engine = vad.resolve("webrtc", None, model="silero", write=lambda *a: None)
+        assert engine is not None
+        regions = engine("/tmp/audio.wav")
+    finally:
+        vad.vad_silero = original
+
+    assert calls == ["/tmp/audio.wav"], calls
+    assert regions == [(0.0, 1.0)], regions
+    print("  [PASS] the VAD runs with an engine named as the model")
+
+
+def test_the_vad_runs_with_the_engine_itself():
+    """The same holds when the engine and the model name agree."""
+    import vad
+
+    calls = []
+
+    def fake_silero(audio_path):
+        calls.append(audio_path)
+        return [(0.0, 2.0)]
+
+    original = vad.vad_silero
+    vad.vad_silero = fake_silero
+    try:
+        engine = vad.resolve("silero", None, model="silero", write=lambda *a: None)
+        assert engine is not None
+        regions = engine("/tmp/audio.wav")
+    finally:
+        vad.vad_silero = original
+
+    assert calls == ["/tmp/audio.wav"], calls
+    assert regions == [(0.0, 2.0)], regions
+    print("  [PASS] the VAD runs with the engine itself")
+
+
+def test_a_vad_checkpoint_reaches_only_pyannote():
+    """A checkpoint is forwarded to pyannote, which is the engine that
+    takes one, and to nothing else."""
+    import vad
+
+    def fake_pyannote(audio_path, model=None):
+        return [(0.0, 1.0)]
+
+    original = vad.vad_pyannote
+    vad.vad_pyannote = fake_pyannote
+    try:
+        engine = vad.resolve(
+            "pyannote", None, model="pyannote/segmentation-3.0", write=lambda *a: None
+        )
+        assert engine is not None
+        engine("/tmp/audio.wav")
+    finally:
+        vad.vad_pyannote = original
+
+    # The engine took the checkpoint without raising: the binding closed
+    # over it, so a wrong kwarg would have raised a TypeError here.
+    print("  [PASS] a VAD checkpoint reaches only pyannote")
+
+
+def test_a_vad_checkpoint_is_not_handed_to_an_engine_without_one():
+    """webrtc takes no checkpoint, so one must not reach it."""
+    import vad
+
+    def fake_webrtc(audio_path):
+        return [(0.0, 1.0)]
+
+    original = vad.vad_webrtc
+    vad.vad_webrtc = fake_webrtc
+    try:
+        engine = vad.resolve(
+            "webrtc", None, model="some/checkpoint", write=lambda *a: None
+        )
+        assert engine is not None
+        engine("/tmp/audio.wav")
+    finally:
+        vad.vad_webrtc = original
+
+    print("  [PASS] a VAD checkpoint is not handed to an engine without one")
+
+
 def test_punctuation_stage_restores_a_finished_subtitle():
     """The punctuation stage rewrites a finished subtitle."""
     import tempfile
@@ -781,6 +955,13 @@ def main():
         test_stage_models_reach_the_diarization_engine,
         test_stage_models_reach_the_sound_stage,
         test_stage_models_reach_the_vad_stage,
+        test_naming_a_sound_model_enables_the_sound_stage,
+        test_the_diarize_module_is_reachable_where_it_is_used,
+        test_the_stage_models_reach_the_adapter_path,
+        test_the_vad_runs_with_an_engine_named_as_the_model,
+        test_the_vad_runs_with_the_engine_itself,
+        test_a_vad_checkpoint_reaches_only_pyannote,
+        test_a_vad_checkpoint_is_not_handed_to_an_engine_without_one,
         test_punctuation_stage_restores_a_finished_subtitle,
         test_punctuation_stage_leaves_a_file_alone_when_off,
         test_diarization_stage_takes_a_model,

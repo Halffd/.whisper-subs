@@ -13,6 +13,7 @@ import model as _model_module
 from model import Segment, TranscriptionContext, get_context
 from adapters.faster_whisper_adapter import _resolve_fw_model
 import app_meta
+import diarize
 import logging
 import psutil
 import time
@@ -2153,7 +2154,10 @@ def transcribe_audio(
                 furigana=kwargs.pop("furigana", False),
                 diarize=kwargs.pop("diarize", False),
                 hf_token=kwargs.pop("hf_token", None),
-                stage_models=kwargs.pop("stage_models", None),
+                # `stage_models` is a named parameter of transcribe_audio,
+                # so it is already bound here and popping it from kwargs
+                # would hand over None.
+                stage_models=stage_models,
                 # These are named parameters of transcribe_audio, so they
                 # are NOT in **kwargs — read them directly.
                 min_speakers=min_speakers,

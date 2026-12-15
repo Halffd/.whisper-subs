@@ -3362,6 +3362,11 @@ def _resolve_sound_events(args) -> bool:
     explicit = getattr(args, "sound_events", None)
     if explicit is not None:
         return bool(explicit)
+    # A named model is an explicit request for the stage: run it and let
+    # the stage report what it cannot do, rather than silently skipping
+    # because the default model happens to be absent.
+    if getattr(args, "sound_model", None):
+        return True
     try:
         import sound_events
 

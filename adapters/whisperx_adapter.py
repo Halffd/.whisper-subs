@@ -72,7 +72,9 @@ class WhisperXAdapter(TranscriptionAdapter):
 
                 vad_model_obj = _vad_mod.build_whisperx_vad(
                     audio_file, vad_engine,
-                    params=kwargs.get("vad_params_extra"), write=write,
+                    params=kwargs.get("vad_params_extra"),
+                    model=kwargs.get("vad_model"),
+                    write=write,
                 )
                 if vad_model_obj is None:
                     write(f"VAD {vad_engine} produced no regions; using raw audio")

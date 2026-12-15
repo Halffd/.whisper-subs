@@ -87,9 +87,16 @@ def diarize(
     max_speakers: Optional[int] = None,
     token: Optional[str] = None,
     device: str = "cpu",
+    model: Optional[str] = None,
     write=print,
 ) -> List[Turn]:
-    """Run the chosen engine and return [(start, end, speaker)] turns."""
+    """Run the chosen engine and return [(start, end, speaker)] turns.
+
+    `model` names the checkpoint the engine loads. Each engine has its own
+    naming: pyannote takes a HuggingFace repo id, NeMo takes a checkpoint
+    name. When it is not given the engine's default is used, which is what
+    the pipeline did before a model could be chosen per stage.
+    """
     resolved = resolve_engine(engine)
     if resolved is None:
         write(
@@ -105,6 +112,7 @@ def diarize(
             max_speakers=max_speakers,
             token=token,
             device=device,
+            model=model,
             write=write,
         )
     return diarize_nemo(
@@ -113,6 +121,7 @@ def diarize(
         min_speakers=min_speakers,
         max_speakers=max_speakers,
         device=device,
+        model=model,
         write=write,
     )
 
@@ -217,7 +226,7 @@ def _pyannote_waveform(audio_file: str):
     return {"waveform": waveform, "sample_rate": sample_rate}
 
 
-def _load_plain_pyannote(auth_token: str, device: str):
+def _load_plain_pyannote(auth_token: str, device: str, model: Optional[str] = None):
     """Load a plain pyannote Pipeline, tolerating API drift across 2.x/3.x/4.x.
 
     pyannote renamed the auth kwarg (`use_auth_token` -> `token`) in 3.x and
@@ -245,7 +254,8 @@ def _load_plain_pyannote(auth_token: str, device: str):
     # `token=` to speechbrain's `from_hparams`, which that release
     # rejects). The older `pyannote/speaker-diarization@2.1` pipeline
     # depends on speechbrain embeddings and fails to load there.
-    model = "pyannote/speaker-diarization-community-1"
+    # A model named by the caller replaces it.
+    model = model or "pyannote/speaker-diarization-community-1"
 
     pipeline = _load_pyannote_from_config(model, auth_token, kwargs, params)
     if pipeline is None:
@@ -512,27 +522,36 @@ def diarize_pyannote(
     max_speakers: Optional[int] = None,
     token: Optional[str] = None,
     device: str = "cpu",
+    model: Optional[str] = None,
     write=print,
 ) -> List[Turn]:
-    """Speaker turns via pyannote (through WhisperX when available)."""
+    """Speaker turns via pyannote (through WhisperX when available).
+
+    `model` names the pipeline to load. WhisperX's wrapper hardcodes its
+    own pipeline, so a named model is loaded through plain pyannote
+    instead: the wrapper cannot be told which checkpoint to use.
+    """
     auth_token = token or os.environ.get("HF_TOKEN")
     if not auth_token:
         write("HF_TOKEN not set, skipping pyannote diarization")
         return []
 
     try:
-        # WhisperX ships the tuned pyannote pipeline; use it when present,
-        # otherwise fall back to a plain pyannote Pipeline. Both go through
-        # the same config-loading path so nested `repo@revision` references
-        # are rewritten before pyannote 4.x rejects them.
-        try:
-            from whisperx.diarize import DiarizationPipeline
+        # WhisperX ships the tuned pyannote pipeline; use it when present
+        # and no other model was named, otherwise fall back to a plain
+        # pyannote Pipeline. Both go through the same config-loading path so
+        # nested `repo@revision` references are rewritten before pyannote
+        # 4.x rejects them.
+        pipeline = None
+        if not model:
+            try:
+                from whisperx.diarize import DiarizationPipeline
 
-            pipeline = _load_whisperx_diarization_pipeline(
-                DiarizationPipeline, auth_token, device
-            )
-        except Exception:
-            pipeline = None
+                pipeline = _load_whisperx_diarization_pipeline(
+                    DiarizationPipeline, auth_token, device
+                )
+            except Exception:
+                pipeline = None
 
         if pipeline is not None:
             diarization = pipeline(
@@ -547,7 +566,7 @@ def diarize_pyannote(
             # there. The waveform is preloaded because pyannote's own file
             # decoding needs torchcodec, which is optional and often
             # broken.
-            pipeline = _load_plain_pyannote(auth_token, device)
+            pipeline = _load_plain_pyannote(auth_token, device, model=model)
             diarization = pipeline(
                 _pyannote_waveform(audio_file),
                 num_speakers=num_speakers,
@@ -587,6 +606,7 @@ def diarize_nemo(
     min_speakers: Optional[int] = None,
     max_speakers: Optional[int] = None,
     device: str = "cpu",
+    model: Optional[str] = None,
     write=print,
 ) -> List[Turn]:
     """Speaker turns via NeMo's MSDD (offline once weights are cached).
@@ -594,6 +614,9 @@ def diarize_nemo(
     MSDD is a two-channel model: each speaker is expected on its own
     input channel. Mono audio is therefore duplicated rather than mixed,
     which is what the NeMo tutorials do for telephonic data.
+
+    `model` names the NeMo checkpoint; the MSDD default is used when it is
+    not given.
     """
     try:
         import numpy as _np
@@ -616,14 +639,14 @@ def diarize_nemo(
             audio = _np.repeat(audio, 2, axis=0)
         waveform = _torch.from_numpy(audio[None, :]).float()
 
-        model = ClusteringDiarizer.from_pretrained(
-            model_name=NEMO_MSDD_MODEL,
+        checkpoint = ClusteringDiarizer.from_pretrained(
+            model_name=model or NEMO_MSDD_MODEL,
             map_location="cpu",
         )
-        model.eval()
+        checkpoint.eval()
 
         with _torch.no_grad():
-            raw = model(waveform)
+            raw = checkpoint(waveform)
 
         turns = []
         labels = sorted({str(t[2]) for t in _iter_nemo_turns(raw)})

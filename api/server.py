@@ -401,6 +401,41 @@ resource_stats = {
 OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Youtube-Subs")
 
 
+def _build_model_plan(request: "TranscriptionRequest"):
+    """The model plan for a request: the ASR model list plus the stage models.
+
+    A request naming one model and no stage models gets the plain
+    single-model plan, so the endpoint behaves exactly as it did before
+    the plan existed.
+    """
+    import model_plan as _plan_module
+
+    models = [request.model_name]
+    for group in request.extra_models or []:
+        models.extend(_plan_module.split_models(group))
+
+    stage_models = {}
+    for attribute, stage in (
+        ("vad_model", "vad"),
+        ("diarize_model", "diarize"),
+        ("sound_model", "sound"),
+        ("punctuation_model", "punctuation"),
+    ):
+        value = getattr(request, attribute, None)
+        if value:
+            stage_models[stage] = value
+
+    try:
+        return _plan_module.build_plan(
+            asr_models=models,
+            stage_models=stage_models or None,
+            strategy=request.model_strategy or "first",
+            resolve=False,
+        )
+    except _plan_module.ModelPlanError as e:
+        raise ValueError(str(e))
+
+
 class TranscriptionRequest(BaseModel):
     source: str = Field(..., description="URL or file path to transcribe")
     model_name: str = Field("large", description="Whisper model name")
@@ -456,6 +491,32 @@ class TranscriptionRequest(BaseModel):
     )
     diarize: Optional[bool] = Field(
         None, description="pyannote speaker labels (needs HF_TOKEN)"
+    )
+
+    # Multi-model / multi-model-type plan.
+    extra_models: Optional[List[str]] = Field(
+        None,
+        description="More speech-recognition models. Together with model_name "
+        "these form the ASR model list; each entry may hold a comma-separated "
+        "list.",
+    )
+    model_strategy: str = Field(
+        "first",
+        description="What to do when several ASR models run: 'first' keeps the "
+        "first that succeeds, 'best' runs them all and keeps the best-scoring "
+        "subtitle, 'merge' runs them all and combines their cues.",
+    )
+    vad_model: Optional[str] = Field(
+        None, description="Model driving the voice-activity-detection stage."
+    )
+    diarize_model: Optional[str] = Field(
+        None, description="Model driving the speaker-diarization stage."
+    )
+    sound_model: Optional[str] = Field(
+        None, description="Model driving the sound-event tagging stage."
+    )
+    punctuation_model: Optional[str] = Field(
+        None, description="Model restoring punctuation and capitalisation."
     )
 
 
@@ -514,6 +575,23 @@ class BatchTranscriptionRequest(BaseModel):
     # MPV IPC
     mpv_ipc: bool = Field(False)
     mpv_socket: Optional[str] = Field("/tmp/mpvsocket")
+
+    # Multi-model / multi-model-type plan.
+    extra_models: Optional[List[str]] = Field(
+        None,
+        description="More speech-recognition models. Together with model_name "
+        "these form the ASR model list; each entry may hold a comma-separated "
+        "list.",
+    )
+    model_strategy: str = Field(
+        "first",
+        description="What to do when several ASR models run: 'first', 'best' or "
+        "'merge'.",
+    )
+    vad_model: Optional[str] = Field(None)
+    diarize_model: Optional[str] = Field(None)
+    sound_model: Optional[str] = Field(None)
+    punctuation_model: Optional[str] = Field(None)
 
     # Batch options
     batch_id: Optional[str] = Field(
@@ -756,6 +834,14 @@ async def start_transcription(
             )
         request.model_name = valid_model_name
 
+    # The plan names the model for every stage. The model list is the
+    # primary model plus any extra_models; the stage flags name the
+    # enrichment models.
+    try:
+        model_plan = _build_model_plan(request)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     # Generate a unique task ID
     task_id = f"task_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
 
@@ -812,6 +898,7 @@ async def start_transcription(
                     else request.min_word_confidence
                 ),
                 furigana=bool(request.furigana),
+                model_plan=model_plan,
             )
 
             # Register the subtitle paths as soon as the unfinished SRT
@@ -824,7 +911,9 @@ async def start_transcription(
             processor.on_srt_created = _on_srt_created
 
             # Process the source
-            job = add_job(request.source, request.model_name)
+            job = add_job(
+                request.source, request.model_name, model_plan=model_plan
+            )
             processor.process(request.source)
 
             # The callback fires when the unfinished SRT is created; if the
@@ -1015,6 +1104,20 @@ async def start_batch_transcription(
                 [m for m in fallback_models if m != request.model_name]
             )
 
+        # The plan names the model for every stage. It is built once for
+        # the batch: every source in the batch runs the same plan.
+        try:
+            model_plan = _build_model_plan(request)
+        except ValueError as e:
+            with task_lock:
+                task_status[task_id]["status"] = "failed"
+                task_status[task_id]["error"] = str(e)
+            with batch_lock:
+                batch_status[batch_id]["failed"] += 1
+                batch_status[batch_id]["processing"] -= 1
+                batch_status[batch_id]["pending"] -= 1
+            return
+
         for attempt, model_name in enumerate(models_to_try[:max_retries]):
             try:
                 with task_lock:
@@ -1047,9 +1150,10 @@ async def start_batch_transcription(
                     end_time=request.end_time,
                     mpv_ipc=request.mpv_ipc,
                     mpv_socket=request.mpv_socket,
+                    model_plan=model_plan,
                 )
 
-                job = add_job(source, model_name)
+                job = add_job(source, model_name, model_plan=model_plan)
                 processor.process(source)
 
                 with task_lock:

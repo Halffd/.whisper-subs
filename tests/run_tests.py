@@ -5303,6 +5303,9 @@ def main():
     feature_suite = os.path.join(
         os.path.dirname(__file__), "test_feature_pairing.py"
     )
+    model_plan_suite = os.path.join(
+        os.path.dirname(__file__), "test_model_plan.py"
+    )
     player_client_suite = os.path.join(
         os.path.dirname(__file__), "test_player_client.py"
     )
@@ -5338,6 +5341,38 @@ def main():
                 )
         except Exception as e:
             runner._record("Feature suite (distil/VAD/diarize)", "FAIL", str(e))
+
+    if os.path.exists(model_plan_suite):
+        try:
+            import subprocess
+
+            result = subprocess.run(
+                [sys.executable, model_plan_suite],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                cwd=os.path.join(os.path.dirname(__file__), ".."),
+            )
+            passed = result.stdout.count("[PASS]")
+            if result.returncode == 0:
+                runner._record(
+                    "Model-plan suite (multi-model, stage models)",
+                    "PASS",
+                    f"{passed} passed",
+                )
+            else:
+                failures = [
+                    line for line in result.stdout.splitlines() if "FAIL" in line
+                ]
+                runner._record(
+                    "Model-plan suite (multi-model, stage models)",
+                    "FAIL",
+                    "; ".join(failures) or result.stdout[-500:],
+                )
+        except Exception as e:
+            runner._record(
+                "Model-plan suite (multi-model, stage models)", "FAIL", str(e)
+            )
 
     if os.path.exists(player_client_suite):
         try:

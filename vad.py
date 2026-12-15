@@ -47,6 +47,7 @@ def register_vad(name: str, fn: Callable[..., List[Region]]) -> None:
 def resolve(
     requested: Optional[str] = None,
     params: Optional[Dict[str, str]] = None,
+    model: Optional[str] = None,
     write=print,
 ) -> Optional[Callable[..., List[Region]]]:
     """Return a ready-to-call VAD, or None when none is usable.
@@ -54,6 +55,9 @@ def resolve(
     An unknown or uninstalled engine degrades to "no VAD" rather than
     aborting the transcription: VAD is an optimization, and a missing
     optional dependency must not cost the user the subtitles.
+
+    `model` names the checkpoint the engine loads. Only pyannote takes
+    one today; the others ignore it.
     """
     wanted = (requested or os.environ.get("WHISPERSUBS_VAD") or DEFAULT_ENGINE)
     wanted = wanted.strip().lower() or DEFAULT_ENGINE
@@ -77,6 +81,8 @@ def resolve(
     extra = dict(params or {})
     if not extra and os.environ.get("WHISPERSUBS_VAD_PARAMS"):
         extra = _parse_params(os.environ["WHISPERSUBS_VAD_PARAMS"])
+    if model:
+        extra["model"] = model
     if extra:
         return functools_partial(fn, **extra)
     return fn
@@ -86,10 +92,11 @@ def detect(
     audio_path: str,
     requested: Optional[str] = None,
     params: Optional[Dict[str, str]] = None,
+    model: Optional[str] = None,
     write=print,
 ) -> List[Region]:
     """Speech regions for `audio_path`, empty when no engine is usable."""
-    engine = resolve(requested, params, write)
+    engine = resolve(requested, params, model=model, write=write)
     if engine is None:
         return []
     try:
@@ -181,17 +188,32 @@ def vad_webrtc(audio_path: str) -> List[Region]:
     return regions
 
 
-def vad_pyannote(audio_path: str) -> List[Region]:
-    """Speech regions via pyannote's VAD."""
+def vad_pyannote(audio_path: str, model: Optional[str] = None) -> List[Region]:
+    """Speech regions via pyannote's VAD.
+
+    `model` names the pipeline to load; pyannote's own VAD pipeline is
+    used when it is not given.
+    """
     try:
         from pyannote.audio import Pipeline
     except ImportError as e:
         raise RuntimeError(f"pyannote.audio not installed ({e})")
 
     token = os.environ.get("HF_TOKEN")
+    # pyannote renamed the auth kwarg in 3.x, so the signature decides
+    # which one is accepted rather than the installed version.
+    import inspect
+
+    params = inspect.signature(Pipeline.from_pretrained).parameters
+    kwargs = {}
+    if "use_auth_token" in params:
+        kwargs["use_auth_token"] = token
+    elif "token" in params:
+        kwargs["token"] = token
+
     pipeline = Pipeline.from_pretrained(
-        "pyannote/voice-activity-detection",
-        use_auth_token=token,
+        model or "pyannote/voice-activity-detection",
+        **kwargs,
     )
     import torch
 
@@ -303,14 +325,23 @@ def build_whisperx_vad(
     audio_path: str,
     requested: Optional[str],
     params: Optional[Dict[str, str]] = None,
+    model: Optional[str] = None,
     write=print,
 ):
     """Run the selected engine and wrap the regions for WhisperX.
 
+    `model` names the checkpoint the engine loads.
+
     Returns None when the engine is unusable so callers can fall back
     to WhisperX's built-in VAD (which needs no wrapper).
     """
-    regions = detect(audio_path, requested=requested, params=params, write=write)
+    regions = detect(
+        audio_path,
+        requested=requested,
+        params=params,
+        model=model,
+        write=write,
+    )
     if not regions:
         return None
 

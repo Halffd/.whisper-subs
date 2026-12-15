@@ -26,6 +26,7 @@ import signal
 import re
 import datetime
 import shutil
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Callable
 from whisper_model_chooser import WhisperModelChooser
@@ -761,12 +762,15 @@ def _speaker_turns_for(
     min_speakers: Optional[int],
     max_speakers: Optional[int],
     write: Callable,
+    model: Optional[str] = None,
 ) -> List[Any]:
     """Speaker turns for an adapter transcription, or [] when disabled.
 
     Runs the chosen engine (or none) on whichever audio file the adapter
     is actually transcribing, so a two-pass run labels the window it is
     working on rather than the whole source.
+
+    `model` names the checkpoint the engine loads.
     """
     try:
         import diarize
@@ -798,6 +802,7 @@ def _speaker_turns_for(
         num_speakers=num_speakers,
         min_speakers=min_speakers,
         max_speakers=max_speakers,
+        model=model,
         write=write,
     )
 
@@ -832,6 +837,7 @@ def _transcribe_with_adapter(
     keep_labels: bool = False,
     sound_events: bool = False,
     audio_analysis: bool = False,
+    stage_models: Optional[Dict[str, str]] = None,
     **kwargs,
 ) -> bool:
     """Transcribe using the adapter system (for all prefixed models).
@@ -931,6 +937,7 @@ def _transcribe_with_adapter(
                 diarize_engine=diarize_engine,
                 vad_engine=vad_engine,
                 vad_params_extra=vad_params_extra,
+                vad_model=(stage_models or {}).get("vad"),
                 **kwargs,
             )
 
@@ -980,6 +987,7 @@ def _transcribe_with_adapter(
                 min_speakers,
                 max_speakers,
                 write,
+                model=(stage_models or {}).get("diarize"),
             )
 
             for segment in segments:
@@ -1058,7 +1066,11 @@ def _transcribe_with_adapter(
         # them: they cost a whole extra pass over the audio plus 68MB.
         if sound_events and not _STOP_REQUESTED and not loop_detected:
             _write_sound_event_cues(
-                audio_file, real_srt, write, start_offset_seconds
+                audio_file,
+                real_srt,
+                write,
+                start_offset_seconds,
+                model=(stage_models or {}).get("sound"),
             )
 
         if _STOP_REQUESTED:
@@ -1127,6 +1139,10 @@ def _transcribe_with_adapter(
                 strip_leading_metadata(real_srt, write=write)
                 os.rename(real_srt, srt_file)
                 write(f"Successfully finalized: {srt_file}")
+                # The punctuation stage runs on the finished subtitle, after
+                # the metadata block is stripped: the model restores the
+                # text, not the header.
+                _apply_punctuation_stage(srt_file, stage_models, write)
             make_files(srt_file)
 
         if mpv_ipc_reload is not None:
@@ -1440,6 +1456,30 @@ def _detect_music_zones(
     ]
 
 
+def _apply_punctuation_stage(
+    srt_file: str,
+    stage_models: Optional[Dict[str, str]] = None,
+    write: Callable = print,
+) -> bool:
+    """Restore punctuation in a finished subtitle, when the plan asks for it.
+
+    The stage is an enrichment: a missing model, an unsupported language or
+    a failure leaves the text as it was. The subtitle is never left
+    half-punctuated — the model either rewrites the file or the file is
+    untouched.
+    """
+    model = (stage_models or {}).get("punctuation")
+    if not model:
+        return False
+    try:
+        import punctuation
+    except Exception as e:
+        write(f"Punctuation stage unavailable ({type(e).__name__})")
+        return False
+
+    return punctuation.restore_srt(srt_file, model_id=model, write=write)
+
+
 def _write_sound_event_cues(
     audio_file: str,
     srt_path: str,
@@ -1447,12 +1487,15 @@ def _write_sound_event_cues(
     offset_seconds: float = 0.0,
     threshold: float = 0.25,
     top_k: int = 3,
+    model: Optional[str] = None,
 ) -> int:
     """Append ``[LABEL]`` cues for sound events to an existing SRT.
 
     The CNN stage runs *after* the transcriber, so its cues are appended to
     the file with numbering that continues from the speech cues already in
     it. Returns how many cues were added.
+
+    `model` names the tagging model to load.
 
     Failures are silent-but-reported: the events are an enrichment, and a
     missing model, a broken decoder, or an model that errors mid-file must
@@ -1470,6 +1513,7 @@ def _write_sound_event_cues(
             write=write,
             threshold=threshold,
             top_k=top_k,
+            model=model,
         )
     except Exception as e:
         write(f"Sound-event detection failed ({e})")
@@ -1927,6 +1971,7 @@ def transcribe_audio(
     diarize_engine: Optional[str] = None,
     vad_engine: Optional[str] = None,
     vad_params_extra: Optional[Dict[str, str]] = None,
+    stage_models: Optional[Dict[str, str]] = None,
     **kwargs,
 ) -> bool:
     """
@@ -2108,6 +2153,7 @@ def transcribe_audio(
                 furigana=kwargs.pop("furigana", False),
                 diarize=kwargs.pop("diarize", False),
                 hf_token=kwargs.pop("hf_token", None),
+                stage_models=kwargs.pop("stage_models", None),
                 # These are named parameters of transcribe_audio, so they
                 # are NOT in **kwargs — read them directly.
                 min_speakers=min_speakers,
@@ -2213,6 +2259,20 @@ def transcribe_audio(
         # Process in smaller chunks with progress tracking
         result_segments, info = whisper_model.transcribe(
             audio_file, **transcribe_params
+        )
+
+        # Speaker turns are computed before the cue loop so the labels can
+        # ride on every written cue: the SRT streamed to the player shows
+        # who is speaking, not just what was said. The turns cover the
+        # window actually being transcribed, so a --start/--end run labels
+        # its own slice rather than the whole source.
+        speaker_turns = _speaker_turns_for(
+            audio_file,
+            diarize_engine,
+            num_speakers,
+            min_speakers,
+            max_speakers,
+            write,
         )
 
         # Stream segments with real-time loop/hallucination detection
@@ -2348,6 +2408,11 @@ def transcribe_audio(
 
                 start_ts = format_timestamp(segment.start)
                 end_ts = format_timestamp(segment.end)
+                if speaker_turns:
+                    # The turns are in the transcribed window's own time
+                    # base, so they are matched before the window offset is
+                    # added to the cue.
+                    diarize.assign_speakers([segment], speaker_turns)
                 srt.write(f"{seg_idx}\n")
                 srt.write(f"{start_ts} --> {end_ts}\n")
                 srt.write(f"{segment.text}\n\n")
@@ -2400,6 +2465,11 @@ def transcribe_audio(
 
             # Rename the temporary file to the final name
             os.rename(temp_srt, original)
+
+            # The punctuation stage runs on the finished subtitle, after
+            # the metadata block is stripped: the model restores the text,
+            # not the header.
+            _apply_punctuation_stage(original, stage_models, write)
 
             # Create JSON metadata file
             try:
@@ -2552,6 +2622,259 @@ def write_srt(segments_file, srt):
             srt.write(f"{text}\n\n")
 
 
+def _read_srt_cues(path: str) -> List[Dict[str, Any]]:
+    """The cues of a finished SRT file, as mappings with start/end/text.
+
+    A missing or empty file yields no cues: a model that produced nothing
+    contributes nothing to the merge, rather than failing the whole run.
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            content = handle.read()
+    except OSError:
+        return []
+
+    cues = []
+    for block in _parse_srt_blocks(content):
+        text = str(block.get("text", "")).strip()
+        if not text or text.startswith("TRANSCRIPTION METADATA"):
+            continue
+        cues.append(
+            {
+                "start": float(block.get("start", 0.0)),
+                "end": float(block.get("end", 0.0)),
+                "text": text,
+            }
+        )
+    return cues
+
+
+def _write_srt_cues(
+    path: str,
+    cues: List[Dict[str, Any]],
+    write: Callable = print,
+) -> None:
+    """Write cues to an SRT file, numbered from one."""
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        for index, cue in enumerate(cues, start=1):
+            start = format_timestamp(float(cue.get("start", 0.0)))
+            end = format_timestamp(float(cue.get("end", 0.0)))
+            handle.write(f"{index}\n")
+            handle.write(f"{start} --> {end}\n")
+            handle.write(f"{str(cue.get('text', '')).strip()}\n\n")
+    write(f"Wrote {len(cues)} cue(s) to {path}")
+
+
+def _process_multi_model(
+    file: str,
+    model_plan,
+    srt_file: str,
+    language: Optional[str] = None,
+    device: str = "cpu",
+    compute_type: str = "int8",
+    force_device: bool = False,
+    auto: bool = True,
+    write: Callable = print,
+    cpu_threads: Optional[int] = None,
+    vad_filter: bool = False,
+    vad_params: Optional[Dict[str, Any]] = None,
+    diarization: bool = False,
+    diarization_params: Optional[Dict[str, Any]] = None,
+    temperature: float = 0,
+    merge_lines: bool = False,
+    keep_labels: bool = False,
+    sound_events: bool = False,
+    audio_analysis: bool = False,
+    gpu_layers: Optional[int] = None,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    mpv_ipc_reload: Optional[Callable] = None,
+    on_srt_created: Optional[Callable[[str, str], None]] = None,
+    mpv_auto: bool = False,
+    mpv_socket: str = "/tmp/mpvsocket",
+    min_speakers: Optional[int] = None,
+    max_speakers: Optional[int] = None,
+    num_speakers: Optional[int] = None,
+    media_source: Optional[str] = None,
+    show_segments: bool = False,
+    source_info: Optional[Dict[str, Any]] = None,
+    keep_unfinished: bool = False,
+    whisperx_vad: bool = True,
+    min_word_confidence: float = 0.4,
+    furigana: bool = False,
+    diarize: bool = False,
+    hf_token: Optional[str] = None,
+    diarize_engine: Optional[str] = None,
+    vad_engine: Optional[str] = None,
+    vad_params_extra: Optional[Dict[str, str]] = None,
+    stage_models: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Run several ASR models over the same audio and combine their cues.
+
+    Each model writes its own subtitle next to the target file, so a run
+    that dies half-way still has every model's work on disk. The strategy
+    decides what the combined subtitle is:
+
+    - ``first``: the first model that succeeds wins, and the others are
+      not run at all. This is the cheap path, and the one that matches
+      the pipeline's existing behaviour when a model fails.
+    - ``best``: every model runs and the one with the best score wins.
+    - ``merge``: every model runs and their cues are combined, each
+      stretch of audio coming from the model that produced the most text
+      there.
+    """
+    import model_plan as _plan_module
+
+    models = list(getattr(model_plan, "asr_models", []) or [])
+    strategy = getattr(model_plan, "strategy", "first") or "first"
+    if not models:
+        return False
+
+    work_dir = tempfile.mkdtemp(prefix="whisper_multi_")
+    results: List[Tuple[str, str]] = []  # (model, srt path)
+
+    def run_one(model: str, index: int) -> Optional[str]:
+        """Transcribe with one model into its own SRT; return the path."""
+        target = os.path.join(work_dir, f"model_{index}.srt")
+        write(f"--- Model {index + 1}/{len(models)}: {model} ---")
+        ok = process_create(
+            file=file,
+            model_name=model,
+            srt_file=target,
+            language=language,
+            device=device,
+            compute_type=compute_type,
+            force_device=force_device,
+            auto=auto,
+            write=write,
+            cpu_threads=cpu_threads,
+            vad_filter=vad_filter,
+            vad_params=vad_params,
+            diarization=diarization,
+            diarization_params=diarization_params,
+            temperature=temperature,
+            merge_lines=merge_lines,
+            keep_labels=keep_labels,
+            sound_events=sound_events,
+            audio_analysis=audio_analysis,
+            gpu_layers=gpu_layers,
+            start_time=start_time,
+            end_time=end_time,
+            mpv_ipc_reload=mpv_ipc_reload,
+            on_srt_created=None,
+            mpv_auto=False,
+            mpv_socket=mpv_socket,
+            min_speakers=min_speakers,
+            max_speakers=max_speakers,
+            num_speakers=num_speakers,
+            media_source=media_source,
+            show_segments=show_segments,
+            source_info=source_info,
+            keep_unfinished=keep_unfinished,
+            whisperx_vad=whisperx_vad,
+            min_word_confidence=min_word_confidence,
+            furigana=furigana,
+            diarize=diarize,
+            hf_token=hf_token,
+            diarize_engine=diarize_engine,
+            vad_engine=vad_engine,
+            vad_params_extra=vad_params_extra,
+            stage_models=stage_models,
+            # The plan drives the stages; a single-model run must not
+            # recurse back into the multi-model path.
+            model_plan=None,
+        )
+        if not ok:
+            write(f"Model {model} failed")
+            return None
+        return target
+
+    try:
+        if strategy == "first":
+            # Stop at the first model that works: the others would only
+            # cost time, and the result is the same file shape.
+            for index, model in enumerate(models):
+                path = run_one(model, index)
+                if path:
+                    results.append((model, path))
+                    break
+            if not results:
+                write("No model produced a transcript")
+                return False
+            cues = _read_srt_cues(results[0][1])
+        else:
+            for index, model in enumerate(models):
+                path = run_one(model, index)
+                if path:
+                    results.append((model, path))
+
+            if not results:
+                write("No model produced a transcript")
+                return False
+
+            transcripts = [
+                (model, _read_srt_cues(path)) for model, path in results
+            ]
+            transcripts = [
+                (model, cues) for model, cues in transcripts if cues
+            ]
+            if not transcripts:
+                write("No model produced any cues")
+                return False
+
+            if strategy == "merge":
+                cues = _plan_module.merge_cues(transcripts, write=write)
+            else:  # "best"
+                scored = []
+                for model, model_cues in transcripts:
+                    score = _score_cues(model_cues)
+                    scored.append((score, model, model_cues))
+                # The highest score wins; a tie keeps the earlier model,
+                # which is the one the user listed first.
+                scored.sort(key=lambda item: item[0], reverse=True)
+                score, model, cues = scored[0]
+                write(
+                    f"Best model: {model} (score {score:.1f}, "
+                    f"{len(cues)} cue(s))"
+                )
+
+        if not cues:
+            write("The combined transcript is empty")
+            return False
+
+        _write_srt_cues(srt_file, cues, write=write)
+        return True
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _score_cues(cues: List[Dict[str, Any]]) -> float:
+    """A rough quality score for one model's transcript.
+
+    Rewards words and covered time, and punishes a transcript that repeats
+    itself: a model that hallucinates the same line over and over covers a
+    lot of time with very little real content.
+    """
+    if not cues:
+        return 0.0
+
+    words = 0
+    covered = 0.0
+    for cue in cues:
+        text = str(cue.get("text", "")).strip()
+        words += len(text.split())
+        start = float(cue.get("start", 0.0))
+        end = float(cue.get("end", start))
+        covered += max(0.0, end - start)
+
+    unique = len({str(c.get("text", "")).strip() for c in cues})
+    repetition_penalty = unique / len(cues)
+    return (words * repetition_penalty) + (covered * 0.1)
+
+
 def process_create(
     file: str,
     model_name: str,
@@ -2596,6 +2919,8 @@ def process_create(
     diarize_engine: Optional[str] = None,
     vad_engine: Optional[str] = None,
     vad_params_extra: Optional[Dict[str, str]] = None,
+    stage_models: Optional[Dict[str, str]] = None,
+    model_plan=None,
 ) -> bool:
     """Creates a new process to retry the transcription. Routes prefixed models through adapters."""
     if language == "none":
@@ -2604,6 +2929,58 @@ def process_create(
         raise ValueError(
             "The 'file' argument cannot be None. Please provide a valid file path."
         )
+
+    # A plan naming several ASR models runs each of them and combines
+    # their cues. A plan naming one is the plain path below, unchanged.
+    if model_plan is not None:
+        plan_models = list(getattr(model_plan, "asr_models", []) or [])
+        if len(plan_models) > 1:
+            return _process_multi_model(
+                file=file,
+                model_plan=model_plan,
+                srt_file=srt_file,
+                language=language,
+                device=device,
+                compute_type=compute_type,
+                force_device=force_device,
+                auto=auto,
+                write=write,
+                cpu_threads=cpu_threads,
+                vad_filter=vad_filter,
+                vad_params=vad_params,
+                diarization=diarization,
+                diarization_params=diarization_params,
+                temperature=temperature,
+                merge_lines=merge_lines,
+                keep_labels=keep_labels,
+                sound_events=sound_events,
+                audio_analysis=audio_analysis,
+                gpu_layers=gpu_layers,
+                start_time=start_time,
+                end_time=end_time,
+                mpv_ipc_reload=mpv_ipc_reload,
+                on_srt_created=on_srt_created,
+                mpv_auto=mpv_auto,
+                mpv_socket=mpv_socket,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+                num_speakers=num_speakers,
+                media_source=media_source,
+                show_segments=show_segments,
+                source_info=source_info,
+                keep_unfinished=keep_unfinished,
+                whisperx_vad=whisperx_vad,
+                min_word_confidence=min_word_confidence,
+                furigana=furigana,
+                diarize=diarize,
+                hf_token=hf_token,
+                diarize_engine=diarize_engine,
+                vad_engine=vad_engine,
+                vad_params_extra=vad_params_extra,
+                stage_models=stage_models,
+            )
+        if plan_models:
+            model_name = plan_models[0]
 
     # Check for prefixed (adapter-based) models - route through adapter system
     is_remote, provider, _ = is_api_model(model_name)
@@ -2645,6 +3022,7 @@ def process_create(
             diarize_engine=diarize_engine,
             vad_engine=vad_engine,
             vad_params_extra=vad_params_extra,
+            stage_models=stage_models,
             min_speakers=min_speakers,
             max_speakers=max_speakers,
             num_speakers=num_speakers,
@@ -2714,6 +3092,8 @@ def process_create(
             show_segments=show_segments,
             source_info=source_info,
             keep_unfinished=keep_unfinished,
+            diarize_engine=diarize_engine,
+            stage_models=stage_models,
         )
         if success:
             return True
@@ -2778,6 +3158,8 @@ def process_create(
                     show_segments=show_segments,
                     source_info=source_info,
                     keep_unfinished=keep_unfinished,
+                    diarize_engine=diarize_engine,
+                    stage_models=stage_models,
                 )
                 if success:
                     write(f"Successfully transcribed with {current_model}")
@@ -2824,6 +3206,8 @@ def process_create(
                     show_segments=show_segments,
                     source_info=source_info,
                     keep_unfinished=keep_unfinished,
+                    diarize_engine=diarize_engine,
+                    stage_models=stage_models,
                 ):
                     write("Successfully transcribed with the VAD filter disabled")
                     return True
@@ -2862,6 +3246,8 @@ def process_create(
                     show_segments=show_segments,
                     source_info=source_info,
                     keep_unfinished=keep_unfinished,
+                    diarize_engine=diarize_engine,
+                    stage_models=stage_models,
                 )
     else:
         write("No model")
@@ -2893,6 +3279,7 @@ def _two_pass_transcribe(
     mpv_ipc_reload: Optional[Callable] = None,
     show_segments: bool = False,
     source_info: Optional[Dict[str, Any]] = None,
+    diarize_engine: Optional[str] = None,
 ) -> bool:
     """
     Two-pass transcription for --start without --start-force:
@@ -2937,6 +3324,7 @@ def _two_pass_transcribe(
         mpv_ipc_reload=mpv_ipc_reload,
         show_segments=show_segments,
         source_info=source_info,
+        diarize_engine=diarize_engine,
     )
 
     if not success:
@@ -2973,6 +3361,7 @@ def _two_pass_transcribe(
         mpv_ipc_reload=mpv_ipc_reload,
         show_segments=show_segments,
         source_info=source_info,
+        diarize_engine=diarize_engine,
     )
 
     if not success:
@@ -3016,6 +3405,7 @@ def _transcribe_single_pass(
     mpv_ipc_reload: Optional[Callable] = None,
     show_segments: bool = False,
     source_info: Optional[Dict[str, Any]] = None,
+    diarize_engine: Optional[str] = None,
 ) -> bool:
     """
     Transcribe a single time range and save to srt_file.
@@ -3044,6 +3434,7 @@ def _transcribe_single_pass(
         mpv_ipc_reload=mpv_ipc_reload,
         show_segments=show_segments,
         source_info=source_info,
+        diarize_engine=diarize_engine,
     )
 
 
@@ -3571,6 +3962,8 @@ def try_transcribe(
     _loop_retry_count: int = 0,
     _loop_spots: Optional[List[float]] = None,
     keep_unfinished: bool = False,
+    diarize_engine: Optional[str] = None,
+    stage_models: Optional[Dict[str, str]] = None,
 ) -> bool:
     """Try transcription with given parameters, supporting resume.
 
@@ -3580,6 +3973,9 @@ def try_transcribe(
     seeing live subtitles. On failure they are always kept now — a
     killed/crashed worker must not have its partial progress renamed
     to the final filename.
+
+    `stage_models` names the model each enrichment stage uses: the keys
+    are "vad", "diarize", "sound" and "punctuation".
     """
     script_path = None
     resume_audio_path = None
@@ -3623,6 +4019,7 @@ def try_transcribe(
                     mpv_ipc_reload=mpv_ipc_reload,
                     show_segments=show_segments,
                     source_info=source_info,
+                    diarize_engine=diarize_engine,
                 )
 
         # --- TIME RANGE CUTTING ---
@@ -3938,6 +4335,28 @@ def try_transcribe(
         metadata_language = effective_language(language, current_model)
         whisper_log = srt_file.replace(".srt", ".whisper.log")
 
+        # Speaker turns are computed here, in the parent, and handed to the
+        # child as plain data: the child runs the model in its own process
+        # and must not load a second, heavy diarization pipeline of its
+        # own. The turns cover the audio actually being transcribed, so a
+        # --start/--end run labels its own window rather than the whole
+        # source.
+        speaker_turns = _speaker_turns_for(
+            audio_to_transcribe,
+            diarize_engine,
+            num_speakers,
+            min_speakers,
+            max_speakers,
+            write,
+            model=(stage_models or {}).get("diarize"),
+        )
+        speaker_turns_json = json.dumps(
+            [
+                [round(float(start), 3), round(float(end), 3), str(speaker)]
+                for start, end, speaker in speaker_turns
+            ]
+        )
+
         # Initialize audio_duration for progress tracking (will be updated after model loads)
         audio_duration = 0
 
@@ -4010,6 +4429,21 @@ compression_fail_streak = 0
 compression_fail_first_ts = 0.0
 compression_fail_max = 20
 
+# Speaker turns, computed by the parent process so this child does not
+# load a second diarization pipeline of its own.
+speaker_turns = json.loads(r"""{speaker_turns_json}""")
+
+def speaker_for(start, end):
+    """The speaker covering most of a cue, or None."""
+    best_speaker = None
+    best_overlap = 0.0
+    for turn_start, turn_end, speaker in speaker_turns:
+        overlap = min(end, turn_end) - max(start, turn_start)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_speaker = speaker
+    return best_speaker
+
 {inspect.getsource(detect_segment_loop)}
 
 {inspect.getsource(count_phrase_repeats)}
@@ -4036,12 +4470,20 @@ def write_segments():
                 start_time = format_timestamp(adjusted_start)
                 end_time = format_timestamp(adjusted_end)
 
+                # The turns are in the transcribed window's own time base,
+                # so they are matched before the window offset is added.
+                segment_text = segment.text.strip()
+                speaker = speaker_for(segment.start, segment.end)
+                if speaker:
+                    marker = f"[{{speaker}}] "
+                    if not segment_text.startswith(marker):
+                        segment_text = f"{{marker}}{{segment_text}}"
+
                 f.write(f"{{current_index}}\\n")
                 f.write(f"{{start_time}} --> {{end_time}}\\n")
-                f.write(f"{{segment.text.strip()}}\\n\\n")
+                f.write(f"{{segment_text}}\\n\\n")
                 f.flush()
 
-                segment_text = segment.text.strip()
                 if show_segments and segment_text:
                     print("SEGMENT_LINE\\t" + start_time + "\\t" + segment_text.replace("\\n", " ").replace("\\t", " "), flush=True)
 
@@ -4462,6 +4904,7 @@ finally:
                     source_info=source_info,
                     _loop_spots=(_loop_spots or []) + [loop_timestamp],
                     keep_unfinished=keep_unfinished,
+                    diarize_engine=diarize_engine,
                 )
             return _finalize_after_loop(
                 unfinished_srt,

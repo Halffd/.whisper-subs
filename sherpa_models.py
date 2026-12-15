@@ -306,6 +306,46 @@ _register(
     )
 )
 
+# --- English punctuation and capitalisation (Edge-Punct-Casing) ---
+# A punctuation model is not a recogniser: it takes the text a recogniser
+# produced and restores punctuation and capitalisation. It is registered
+# here because it is fetched, verified and cached exactly like the
+# recognisers are, and because sherpa-onnx loads it the same way.
+_register(
+    SherpaModel(
+        "punct-en-2024-08-06",
+        "English punctuation and capitalisation (int8)",
+        ["en"],
+        {"kind": "punctuation"},
+        [
+            _archive(
+                f"{SHERPA_RELEASES}/punctuation-models/"
+                "sherpa-onnx-online-punct-en-2024-08-06.tar.bz2",
+                30_667_839,
+                "9f5e5a72c7d2829635bd074fce92b6bbd5b78da8a52e7ad8ed1be933f366b99d",
+                "sherpa-onnx-online-punct-en-2024-08-06",
+                [
+                    _file(
+                        "model.int8.onnx",
+                        "",
+                        7_490_500,
+                        "9d611f445fe4a46186080fe161be6059d87d72eb88d3a8cb00c1a06e83a6067e",
+                    ),
+                    _file(
+                        "bpe.vocab",
+                        "",
+                        149_430,
+                        "e118b7ad88c54db562517df49e1cffd4836d166c34fb190fd311d7f34eb238f5",
+                    ),
+                ],
+            )
+        ],
+        "Apache-2.0",
+        "https://huggingface.co/frankyoujian/Edge-Punct-Casing",
+        streaming=False,
+    )
+)
+
 MODEL_IDS: List[str] = list(MODELS)
 
 
@@ -411,7 +451,14 @@ def _fetch_archive(
     # Keep the archive readable for the duration of the walk.
     with tarfile.open(bundle, "r:bz2") as tar:
         for member in tar.getmembers():
-            parts = member.name.split("/")
+            # A tarball's members may or may not carry a leading "./", and
+            # the release bundles differ: some store the directory bare,
+            # others store it as "./<dir>". The prefix is matched after
+            # that optional "." is dropped, so one spec works for both.
+            name = member.name
+            while name.startswith("./"):
+                name = name[2:]
+            parts = name.split("/")
             if len(parts) < 2 or parts[0] != prefix:
                 continue
             relative = "/".join(parts[1:])

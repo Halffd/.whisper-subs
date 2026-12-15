@@ -89,16 +89,38 @@ def cache_root() -> str:
     )
 
 
-def model_path() -> str:
+def model_path(model: Optional[str] = None) -> str:
+    """Path to the tagging model.
+
+    `model` names a sherpa-onnx model id; the model shipped with the
+    project is used when it is not given.
+    """
+    if model:
+        return _sherpa_model_path(model)
     return os.path.join(cache_root(), "model.int8.onnx")
+
+
+def _sherpa_model_path(model_id: str) -> str:
+    """Path to a sherpa-onnx model prepared by `sherpa_models`."""
+    try:
+        import sherpa_models
+
+        directory = sherpa_models.ensure_model(model_id)
+        return os.path.join(directory, "model.int8.onnx")
+    except Exception:
+        # Fall back to the shipped layout so a missing optional
+        # dependency cannot crash the stage.
+        return os.path.join(cache_root(), "model.int8.onnx")
 
 
 def labels_path() -> str:
     return os.path.join(cache_root(), "class_labels_indices.csv")
 
 
-def is_installed() -> bool:
+def is_installed(model: Optional[str] = None) -> bool:
     """True when both the model and its label table are present."""
+    if model:
+        return os.path.exists(model_path(model))
     return os.path.exists(model_path()) and os.path.exists(labels_path())
 
 
@@ -152,6 +174,7 @@ def detect_events(
     threshold: float = 0.25,
     top_k: int = 3,
     include_speech: bool = False,
+    model: Optional[str] = None,
 ) -> List[Event]:
     """Sound events over ``audio_file``, as ``[start, end, label, prob]``.
 
@@ -159,15 +182,18 @@ def detect_events(
     ``step_seconds`` (default: the window length, i.e. non-overlapping). Each
     window yields at most ``top_k`` labels above ``threshold``.
 
+    `model` names the tagging model to load; the model shipped with the
+    project is used when it is not given.
+
     Returns [] when the model is not installed, ffmpeg is missing, or the
     file cannot be decoded — sound events are an enrichment, and a missing
     one must not fail a transcription. That trade-off is stated here rather
     than discovered from a silent exception.
     """
-    if not is_installed():
+    if not is_installed(model):
         write(
             "Sound-event detection skipped: model not installed "
-            f"(expected {model_path()})"
+            f"(expected {model_path(model)})"
         )
         return []
     samples = decode_pcm(audio_file)
@@ -192,7 +218,7 @@ def detect_events(
 
     try:
         config = sherpa_onnx.AudioTaggingConfig()
-        config.model.zipformer.model = model_path()
+        config.model.zipformer.model = model_path(model)
         config.labels = labels_path()
         config.top_k = int(top_k)
         tagger = sherpa_onnx.AudioTagging(config)

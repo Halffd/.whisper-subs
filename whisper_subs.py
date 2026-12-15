@@ -42,6 +42,7 @@ except Exception:
 _transcribe_module = None
 _twitch_vod_module = None
 _model_module = None
+_model_plan_module = None
 _livestream_transcriber_module = None
 _helper_files_module = None
 
@@ -93,6 +94,63 @@ def _get_livestream_transcriber():
     if _livestream_transcriber_module is None:
         import livestream_transcriber as _livestream_transcriber_module
     return _livestream_transcriber_module
+
+
+def _get_model_plan():
+    """Lazy import for model_plan module"""
+    global _model_plan_module
+    if _model_plan_module is None:
+        import model_plan as _model_plan_module
+    return _model_plan_module
+
+
+def _resolve_model_plan(plan, model_name: str):
+    """The plan to run with: the given one, or a default built from the model.
+
+    A caller that passes no plan gets the single-model plan, so the rest of
+    the pipeline always has a plan to consult and never has to ask
+    whether there is one.
+    """
+    module = _get_model_plan()
+    if plan is None:
+        return module.default_plan(model_name)
+    if isinstance(plan, dict):
+        return module.ModelPlan.from_dict(plan)
+    if not plan.asr_models:
+        # A plan naming only enrichment stages still needs an ASR model;
+        # the caller's model is it.
+        return module.build_plan(
+            asr_models=[model_name],
+            stage_models={
+                stage: spec.model
+                for stage, spec in plan.stages.items()
+                if spec.enabled and spec.model and stage != "asr"
+            },
+            strategy=plan.strategy,
+            resolve=False,
+        )
+    return plan
+
+
+def _stage_models_for(plan):
+    """The model each enrichment stage uses, as a plain dict.
+
+    The ASR stage is not here: it is the plan's model list, and the
+    pipeline runs it directly. What is left are the enrichment stages,
+    each of which takes exactly one model.
+    """
+    if plan is None:
+        return {}
+    if isinstance(plan, dict):
+        plan = _get_model_plan().ModelPlan.from_dict(plan)
+    stages = getattr(plan, "stages", None)
+    if not stages:
+        return {}
+    return {
+        stage: spec.model
+        for stage, spec in stages.items()
+        if stage != "asr" and getattr(spec, "enabled", False) and spec.model
+    }
 
 
 # --- Configuration ---
@@ -168,7 +226,7 @@ def save_jobs(jobs):
         json.dump(jobs, f, indent=4)
 
 
-def add_job(source, model_name):
+def add_job(source, model_name, model_plan=None):
     jobs = get_jobs()
     job_id = len(jobs) + 1
     new_job = {
@@ -179,6 +237,14 @@ def add_job(source, model_name):
         "status": "initializing",
         "tasks": [],
     }
+    # The plan is recorded so the job history says what actually ran: a
+    # job that used three models or a punctuation stage is not the same
+    # job as one that used a single recogniser.
+    if model_plan is not None:
+        try:
+            new_job["model_plan"] = model_plan.to_dict()
+        except AttributeError:
+            new_job["model_plan"] = model_plan
     jobs.append(new_job)
     save_jobs(jobs)
     return new_job
@@ -248,8 +314,20 @@ def list_jobs():
         )
         progress_str = f"{completed_tasks}/{total_tasks}" if total_tasks > 0 else "N/A"
 
+        # A job that ran several models is not the same job as one that ran
+        # a single recogniser, so the list shows the whole set rather than
+        # only the first name.
+        model_str = str(job.get("model", ""))
+        plan = job.get("model_plan")
+        if isinstance(plan, dict):
+            models = plan.get("asr_models") or []
+            if len(models) > 1:
+                model_str = ", ".join(str(m) for m in models)
+        if len(model_str) > 25:
+            model_str = model_str[:22] + "..."
+
         print(
-            f"{job['id']:<4} {date_str:<20} {job['model']:<15} {job['status']:<12} {progress_str:<12} {source_str}"
+            f"{job['id']:<4} {date_str:<20} {model_str:<15} {job['status']:<12} {progress_str:<12} {source_str}"
         )
 
 
@@ -321,8 +399,13 @@ class WhisperSubs:
         save_video: bool = False,
         save_thumbnail: bool = True,
         show: bool = False,
+        model_plan=None,
     ):
         self.model_name = model_name
+        # The plan names the model for every pipeline stage and how
+        # several ASR models combine. A plan with no ASR model falls back
+        # to `model_name`, so every existing caller keeps working.
+        self.model_plan = _resolve_model_plan(model_plan, model_name)
         self.device = device
         self.compute_type = compute_type
         self.force = force
@@ -2769,6 +2852,10 @@ class WhisperSubs:
                 min_speakers=getattr(self, "min_speakers", None),
                 max_speakers=getattr(self, "max_speakers", None),
                 num_speakers=getattr(self, "num_speakers", None),
+                model_plan=getattr(self, "model_plan", None),
+                stage_models=_stage_models_for(
+                    getattr(self, "model_plan", None)
+                ),
             ):
                 self.log("Transcription successful.")
                 # Update the SRT filename in case it was changed during processing
@@ -3180,7 +3267,11 @@ class WhisperSubs:
         if isinstance(job_or_source, dict):
             job = job_or_source
         else:
-            job = add_job(job_or_source, self.model_name)
+            job = add_job(
+                job_or_source,
+                self.model_name,
+                model_plan=getattr(self, "model_plan", None),
+            )
 
         # Normalize source to list
         if isinstance(job["source"], str):
@@ -3861,7 +3952,52 @@ Examples:
         nargs="?",
         help="Whisper model name/index/fuzzy ('tiny', 'lv3', 'medium en'). "
         "Optional on the fast path: omitted means ask (15s) then pick the "
-        "largest model that fits.",
+        "largest model that fits. A comma-separated list runs several "
+        "models ('small,large-v3').",
+    )
+    model_group.add_argument(
+        "--model",
+        dest="extra_models",
+        action="append",
+        default=[],
+        metavar="MODEL[,MODEL...]",
+        help="Add more speech-recognition models. Repeatable; each value may "
+        "hold a comma-separated list. Together with the positional model "
+        "these form the ASR model list.",
+    )
+    model_group.add_argument(
+        "--model-strategy",
+        choices=["first", "best", "merge"],
+        default="first",
+        help="What to do when several ASR models run: 'first' keeps the first "
+        "that succeeds, 'best' runs them all and keeps the best-scoring "
+        "subtitle, 'merge' runs them all and combines their cues "
+        "(default: first).",
+    )
+    model_group.add_argument(
+        "--vad-model",
+        default=None,
+        metavar="MODEL",
+        help="Model driving the voice-activity-detection stage.",
+    )
+    model_group.add_argument(
+        "--diarize-model",
+        default=None,
+        metavar="MODEL",
+        help="Model driving the speaker-diarization stage.",
+    )
+    model_group.add_argument(
+        "--sound-model",
+        default=None,
+        metavar="MODEL",
+        help="Model driving the sound-event tagging stage.",
+    )
+    model_group.add_argument(
+        "--punctuation-model",
+        default=None,
+        metavar="MODEL",
+        help="Model restoring punctuation and capitalisation "
+        "(e.g. punct-en-2024-08-06).",
     )
     model_group.add_argument(
         "source",
@@ -4698,6 +4834,12 @@ def main():
                     )
                     return 1
                 model_for_this_source = _get_model().getName(source_model)
+                # Each source may name its own model, so the plan is built
+                # per source rather than once for the whole file.
+                source_plan = _get_model_plan().build_plan(
+                    asr_models=[model_for_this_source],
+                    resolve=False,
+                )
                 processor = WhisperSubs(
                     model_name=model_for_this_source,
                     device="cuda" if args.gpu else args.device,
@@ -4752,6 +4894,7 @@ def main():
                         else ("pending" if args.playlist else None)
                     ),
                     playlist_path=args.playlist_file,
+                    model_plan=source_plan,
                 )
                 processor.process(source_info["url"])
 
@@ -4810,12 +4953,38 @@ def main():
             # work). An explicit --url/--file/--dir above wins, and a
             # positional that is only a model leaves the source to the
             # clipboard below.
-            detected_source, detected_model = model_resolve.disambiguate_positionals(
-                args.source, args.model, _get_model().ALL_MODEL_NAMES
+            #
+            # A comma-separated positional ("tiny,base") is a model list,
+            # not one model: it is split here so the source/model
+            # disambiguation sees a single name, and the rest of the list
+            # joins the extra models the plan is built from.
+            positional_model = args.model
+            if positional_model and "," in positional_model:
+                parts = _get_model_plan().split_models(positional_model)
+                args.model = parts[0] if parts else None
+                args.extra_models = list(args.extra_models) + parts[1:]
+
+            # The models named by --model are known to be models, so the
+            # disambiguation only has to sort out the positional: one
+            # positional that is a file or a URL is the source, and one
+            # that names a model is the model. A source that the
+            # disambiguation cannot place stays the source, so
+            # "wsub --model tiny FILE" does not read FILE as a model.
+            detected_source, detected_model = (
+                model_resolve.disambiguate_positionals(
+                    args.source,
+                    args.model,
+                    _get_model().ALL_MODEL_NAMES,
+                )
             )
+
             job_or_source = detected_source
-            if detected_model:
-                args.model = detected_model
+            args.source = detected_source
+            # The disambiguation moves the positional between the two
+            # slots, so the model slot is set from its answer rather than
+            # only when there is one: a positional that turned out to be
+            # the source must not stay in the model slot as well.
+            args.model = detected_model
             print(
                 "Source: "
                 + (job_or_source or "(clipboard)")
@@ -4824,12 +4993,54 @@ def main():
                 print(f"Model: {args.model}")
 
         model_to_use = args.model
-        if not model_to_use:
+        if not model_to_use and not args.extra_models:
             model_to_use = prompt_for_model() or largest_compatible_model(
                 "cuda" if args.gpu else args.device
             )
             print(f"Model: {model_to_use}")
-        model_to_use = _get_model().getName(model_to_use)
+
+        # The plan names the model for every stage. The positional model and
+        # any --model values form the ASR list; the stage flags name the
+        # enrichment models. A comma-separated positional ("small,large-v3")
+        # is the same thing as two --model values.
+        try:
+            model_plan = _get_model_plan().plan_from_args(
+                args, known_models=_get_model().ALL_MODEL_NAMES
+            )
+        except _get_model_plan().ModelPlanError as exc:
+            parser.error(str(exc))
+        if not model_plan.asr_models and model_to_use:
+            model_plan = _get_model_plan().build_plan(
+                asr_models=[model_to_use],
+                stage_models={
+                    stage: spec.model
+                    for stage, spec in model_plan.stages.items()
+                    if spec.enabled and spec.model and stage != "asr"
+                },
+                strategy=model_plan.strategy,
+                resolve=False,
+            )
+        if model_plan.asr_models:
+            # The plan already resolved every name through the fuzzy
+            # matcher, so a name that did not resolve is left as typed and
+            # the backend reports it precisely.
+            model_to_use = model_plan.asr_models[0]
+            if len(model_plan.asr_models) > 1:
+                print(
+                    "Models: " + ", ".join(model_plan.asr_models)
+                    + f" (strategy: {model_plan.strategy})"
+                )
+            else:
+                print(f"Model: {model_to_use}")
+        stage_models = {
+            stage: spec.model
+            for stage, spec in model_plan.stages.items()
+            if spec.enabled and spec.model and stage != "asr"
+        }
+        if stage_models:
+            print("Stage models:")
+            for stage, name in stage_models.items():
+                print(f"  {stage}: {name}")
 
         # If no source provided, check clipboard
         if not job_or_source:
@@ -4879,7 +5090,7 @@ def main():
         # For process file, we'll get the model from the file or use default
         # This will be handled in the process file loop
         pass
-    elif not args.model and not any(
+    elif not args.model and not args.extra_models and not any(
         [
             args.list,
             args.continue_last,
@@ -4893,7 +5104,14 @@ def main():
             "Model argument is required unless using --list, --continue, --url, --file, or --dir."
         )
     else:
-        model_to_use = _get_model().getName(args.model)
+        # The model list can come from the positional or from --model, so
+        # the positional may be empty here while the list is not. The plan
+        # already resolved the list, so its first model is the one to use
+        # and an empty positional must not clear it.
+        if args.model:
+            model_to_use = _get_model().getName(args.model)
+        elif not model_to_use and model_plan.asr_models:
+            model_to_use = model_plan.asr_models[0]
 
     # Handle live stream transcription separately
     if getattr(args, "repair_channels", False):
@@ -5022,6 +5240,7 @@ def main():
             ytdlp_args=args.ytdlp_args,
             ytdlp_keep=args.ytdlp_keep,
             ytdlp_autoupgrade=args.ytdlp_autoupgrade,
+            model_plan=model_plan,
         )
 
         if args.ytdlp:

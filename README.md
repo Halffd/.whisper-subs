@@ -432,6 +432,74 @@ Notes:
   degrades to *no speaker labels* and keeps transcribing.
 - Every engine emits the same `[SPK_1]`, `[SPK_2]`, … numbering.
 
+### Several models at once
+
+One model can be wrong in ways another is not. Passing a comma-separated
+list runs each model over the same audio and combines the results:
+
+```bash
+# Two models, merged into one subtitle
+whisper_subs.py tiny,base --model-strategy merge clip.mp4
+
+# Two models, the better transcript wins
+whisper_subs.py tiny,base --model-strategy best clip.mp4
+
+# The first model's transcript wins
+whisper_subs.py tiny,base --model-strategy first clip.mp4
+```
+
+| Strategy | Result |
+|---|---|
+| `first` | The first model's transcript, unchanged. The others still run, so their cost is paid for nothing. |
+| `best` | The transcript that scores highest on repetition and coverage. One model's output, whole. |
+| `merge` | A cue-level merge: every stretch of audio goes to the model that produced the most text there. |
+
+`merge` is the interesting one. The result is a disjoint cover of the
+audio — no two cues overlap and no word is said twice — so a model that
+mangled one sentence cannot overwrite another model that got it right. A
+stretch where both models agree is emitted once; a stretch where one
+model is empty goes to the other.
+
+### A model per stage
+
+The stages of a transcription are separate jobs, and each can name its
+own model. The ASR models are the ones listed above; the other stages
+take their own model type:
+
+```bash
+# ASR with two models, then punctuation from the sherpa model
+whisper_subs.py tiny,base --model-strategy merge \
+    --punctuation-model punct-en-2024-08-06 clip.mp4
+
+# Every stage named explicitly
+whisper_subs.py large-v3 \
+    --vad-model silero \
+    --diarize-model pyannote/speaker-diarization-community-1 \
+    --sound-model audio-tagging \
+    --punctuation-model punct-en-2024-08-06 clip.mp4
+```
+
+| Stage | Flag | Model type | Default |
+|---|---|---|---|
+| ASR | the positional model, or `--model` | `faster-whisper`, `whispercpp`, `sherpa`, `groq`, … | `large-v3` |
+| VAD | `--vad-model` | `silero`, `pyannote`, `webrtc` | off |
+| Diarization | `--diarize-model` | a pyannote or NeMo checkpoint | off |
+| Sound events | `--sound-model` | a sherpa-onnx audio-tagging model | off |
+| Punctuation | `--punctuation-model` | a sherpa punctuation model | off |
+
+A stage with no model named is skipped, so nothing extra is downloaded or
+run. The punctuation stage, for instance, only does its work when you
+name a model for it.
+
+The `--model` flag is repeatable and each value may itself hold a
+comma-separated list, so the models can also be given without the
+positional argument:
+
+```bash
+whisper_subs.py --model tiny,base --model-strategy merge clip.mp4
+whisper_subs.py --model tiny --model base --model-strategy merge clip.mp4
+```
+
 ## Installation
 
 ### Base (local faster-whisper)
@@ -666,6 +734,26 @@ Human-made captions are preferred; automatic ones require
 `allow_automatic=true`. Both the CLI and the Android app use these, so a
 link that already has human captions never gets transcribed.
 
+### Multi-model requests
+
+The transcription request takes the same model plan the CLI does:
+
+```json
+{
+  "source": "https://www.youtube.com/watch?v=L3MFjZXyMcI",
+  "model_name": "small",
+  "extra_models": ["base", "large-v3"],
+  "model_strategy": "merge",
+  "punctuation_model": "punct-en-2024-08-06",
+  "vad_model": "silero"
+}
+```
+
+`model_name` and `extra_models` form the ASR model list; each entry of
+`extra_models` may itself hold a comma-separated list. `model_strategy`
+is `first`, `best` or `merge`, and the `*_model` fields name the model
+for each enrichment stage.
+
 ## Testing
 
 ```bash
@@ -690,6 +778,9 @@ python tests/run_tests.py --generate-audio
 
 # Run adapter registry unit tests only
 python tests/test_adapter_registry.py
+
+# Run the multi-model / stage-model suite on its own
+python tests/test_model_plan.py
 
 # Test a single model directly
 python tests/test_transcribe.py audio.wav groq:whisper-large-v3

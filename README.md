@@ -530,6 +530,15 @@ spellings. `stage=model`, `stage:model` and `stage model` all read the
 same. An `asr=` assignment joins the positional model list rather than
 replacing it, so `wsub clip.mp4 --model-type asr=base` runs two models.
 
+Only the ASR stage accepts a comma-separated list of models. Every other
+stage drives exactly one model, so a list there is refused by name
+rather than quietly reduced to its first entry:
+
+```
+whisper_subs.py: error: Stage 'vad' runs one model, but 2 were given:
+silero, webrtc. Only the ASR stage accepts a list of models.
+```
+
 ## Installation
 
 ### Base (local faster-whisper)

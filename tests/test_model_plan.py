@@ -191,6 +191,75 @@ def test_the_model_type_flag_reaches_the_command_line():
     print("  [PASS] the model-type flag reaches the command line")
 
 
+def test_a_list_is_rejected_for_a_single_model_stage():
+    """A stage other than ASR runs one model, so a list must be refused.
+
+    Silently keeping the first would drop the rest without a word, and
+    passing the whole string on would reach the backend as one nonsense
+    checkpoint name. Both are worse than an error that names the stage.
+    """
+    import argparse
+
+    from model_plan import ModelPlanError, plan_from_args
+
+    def make(**overrides):
+        base = dict(
+            model="tiny",
+            extra_models=[],
+            vad_model=None,
+            diarize_model=None,
+            sound_model=None,
+            punctuation_model=None,
+            model_strategy="first",
+            model_types=[],
+        )
+        base.update(overrides)
+        return argparse.Namespace(**base)
+
+    for label, overrides in (
+        ("model-type", {"model_types": ["vad=silero,webrtc"]}),
+        ("vad-model", {"vad_model": "silero,webrtc"}),
+        ("sound-model", {"sound_model": "a,b"}),
+        ("punctuation-model", {"punctuation_model": "a,b"}),
+        ("diarize-model", {"diarize_model": "a,b"}),
+    ):
+        try:
+            plan_from_args(make(**overrides))
+        except ModelPlanError as e:
+            message = str(e)
+            assert "one model" in message, message
+            assert "ASR" in message, message
+            # The message names what was given, so the user can see
+            # which of their models was the unwanted extra.
+            assert "silero" in message or "a" in message, message
+        else:
+            raise AssertionError(
+                f"a model list for the {label} flag must be rejected"
+            )
+    print("  [PASS] a list is rejected for a single-model stage")
+
+
+def test_the_asr_stage_still_accepts_a_list():
+    """Only ASR runs several models, and it must keep doing so."""
+    import argparse
+
+    from model_plan import plan_from_args
+
+    args = argparse.Namespace(
+        model="tiny",
+        extra_models=[],
+        vad_model=None,
+        diarize_model=None,
+        sound_model=None,
+        punctuation_model=None,
+        model_strategy="merge",
+        model_types=["asr=base,small"],
+    )
+    plan = plan_from_args(args)
+    assert plan.asr_models == ["tiny", "base", "small"], plan.asr_models
+    print("  [PASS] the ASR stage still accepts a list")
+
+
 def test_unknown_stage_is_rejected():
     """An unknown stage names itself in the error, so the typo is visible."""
     from model_plan import ModelPlanError, build_plan
@@ -1034,6 +1103,8 @@ def main():
         test_the_model_type_flag_accepts_the_usual_separators,
         test_a_model_type_asr_joins_the_asr_list,
         test_an_unknown_model_type_is_rejected_by_name,
+        test_a_list_is_rejected_for_a_single_model_stage,
+        test_the_asr_stage_still_accepts_a_list,
         test_the_model_type_flag_reaches_the_command_line,
         test_unknown_stage_is_rejected,
         test_unknown_strategy_is_rejected,

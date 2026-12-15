@@ -336,6 +336,27 @@ def default_plan(model_name: str) -> ModelPlan:
     return build_plan(asr_models=[model_name], resolve=False)
 
 
+def _single_stage_model(stage: str, value: str) -> str:
+    """The one model a stage runs, or an error naming the stage.
+
+    Every stage except ASR drives exactly one model, and none of them
+    can run several. A comma-separated list therefore has no meaning
+    here: taking the first would silently drop the rest, and passing the
+    whole string on would reach the backend as one nonsense checkpoint
+    name. Both are worse than saying so.
+    """
+    names = split_models(value)
+    if not names:
+        raise ModelPlanError(f"No model given for stage '{stage}'")
+    if len(names) > 1:
+        raise ModelPlanError(
+            f"Stage '{stage}' runs one model, but {len(names)} were given: "
+            + ", ".join(names)
+            + ". Only the ASR stage accepts a list of models."
+        )
+    return names[0]
+
+
 def plan_from_args(
     args,
     known_models: Optional[Sequence[str]] = None,
@@ -365,7 +386,7 @@ def plan_from_args(
     ):
         value = getattr(args, attribute, None)
         if value:
-            stage_models[stage] = value
+            stage_models[stage] = _single_stage_model(stage, value)
 
     # `--model-type STAGE=MODEL` assigns a model to a model type in one
     # argument. It joins the dedicated flags rather than replacing them:
@@ -387,10 +408,8 @@ def plan_from_args(
                 if name not in models:
                     models.append(name)
             continue
-        # A stage other than ASR runs one model. A list means the user
-        # wants several; the first is the one that drives the stage, and
-        # the rest are kept so nothing is silently dropped.
-        stage_models[canonical] = names[0]
+        # A stage other than ASR runs one model.
+        stage_models[canonical] = _single_stage_model(canonical, model)
 
     strategy = getattr(args, "model_strategy", None) or "first"
     if len(models) > 1 and strategy == "first":

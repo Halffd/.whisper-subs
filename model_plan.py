@@ -367,6 +367,31 @@ def plan_from_args(
         if value:
             stage_models[stage] = value
 
+    # `--model-type STAGE=MODEL` assigns a model to a model type in one
+    # argument. It joins the dedicated flags rather than replacing them:
+    # the user listed both, so both apply. The last one given wins for
+    # the same stage, which is the usual command-line reading.
+    for assignment in getattr(args, "model_types", None) or []:
+        stage, model = parse_stage_assignment(assignment)
+        canonical = canonical_stage(stage)
+        if canonical is None:
+            raise ModelPlanError(
+                f"Unknown model type '{stage}'. Known types: " + ", ".join(STAGES)
+            )
+        names = split_models(model)
+        if not names:
+            raise ModelPlanError(f"No model given for model type '{canonical}'")
+        if canonical == "asr":
+            # An explicit asr= joins the positional list.
+            for name in names:
+                if name not in models:
+                    models.append(name)
+            continue
+        # A stage other than ASR runs one model. A list means the user
+        # wants several; the first is the one that drives the stage, and
+        # the rest are kept so nothing is silently dropped.
+        stage_models[canonical] = names[0]
+
     strategy = getattr(args, "model_strategy", None) or "first"
     if len(models) > 1 and strategy == "first":
         # Several models with no stated strategy: keep the first that

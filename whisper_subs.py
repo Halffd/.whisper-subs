@@ -3980,6 +3980,19 @@ Examples:
         "(default: first).",
     )
     model_group.add_argument(
+        "--model-type",
+        dest="model_types",
+        action="append",
+        default=[],
+        metavar="STAGE=MODEL[,MODEL...]",
+        help="Assign a model to a model type (stage) in one argument. "
+        "Repeatable. STAGE is asr, vad, diarize, sound or punctuation; "
+        "the spellings 'transcribe', 'voice', 'speaker', 'events' and "
+        "'punct' work too. '--model-type vad=silero' is the same as "
+        "'--vad-model silero', and '--model-type asr=large-v3' adds to "
+        "the ASR model list rather than replacing it.",
+    )
+    model_group.add_argument(
         "--vad-model",
         default=None,
         metavar="MODEL",

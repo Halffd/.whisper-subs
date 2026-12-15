@@ -82,6 +82,115 @@ def test_plan_from_args_assigns_stage_models():
     print("  [PASS] stage flags assign one model per stage")
 
 
+def test_the_model_type_flag_assigns_a_model_to_a_stage():
+    """`--model-type STAGE=MODEL` names the model for a model type.
+
+    This is the one-argument form of the per-stage flags: the user can
+    list every model and the type it belongs to in a single place.
+    """
+    import argparse
+
+    from model_plan import plan_from_args
+
+    args = argparse.Namespace(
+        model="tiny",
+        extra_models=[],
+        vad_model=None,
+        diarize_model=None,
+        sound_model=None,
+        punctuation_model=None,
+        model_strategy="first",
+        model_types=["vad=silero", "punctuation=punct-en-2024-08-06"],
+    )
+    plan = plan_from_args(args)
+    assert plan.model_for("asr") == "tiny"
+    assert plan.model_for("vad") == "silero"
+    assert plan.model_for("punctuation") == "punct-en-2024-08-06"
+    assert plan.model_for("sound") is None
+    print("  [PASS] the model-type flag assigns a model to a stage")
+
+
+def test_the_model_type_flag_accepts_the_usual_separators():
+    """`stage=model`, `stage:model` and `stage model` all read the same."""
+    import argparse
+
+    from model_plan import plan_from_args
+
+    for spelling in ("vad=silero", "vad:silero", "vad silero"):
+        args = argparse.Namespace(
+            model="tiny",
+            extra_models=[],
+            vad_model=None,
+            diarize_model=None,
+            sound_model=None,
+            punctuation_model=None,
+            model_strategy="first",
+            model_types=[spelling],
+        )
+        plan = plan_from_args(args)
+        assert plan.model_for("vad") == "silero", spelling
+    print("  [PASS] the model-type flag accepts the usual separators")
+
+
+def test_a_model_type_asr_joins_the_asr_list():
+    """An `asr=` assignment adds to the ASR models rather than replacing
+    them: the user listed both, so both run."""
+    import argparse
+
+    from model_plan import plan_from_args
+
+    args = argparse.Namespace(
+        model="tiny",
+        extra_models=[],
+        vad_model=None,
+        diarize_model=None,
+        sound_model=None,
+        punctuation_model=None,
+        model_strategy="merge",
+        model_types=["asr=base"],
+    )
+    plan = plan_from_args(args)
+    assert plan.asr_models == ["tiny", "base"], plan.asr_models
+    print("  [PASS] a model-type asr joins the ASR list")
+
+
+def test_an_unknown_model_type_is_rejected_by_name():
+    """An unknown model type names itself, so the typo is visible."""
+    import argparse
+
+    from model_plan import ModelPlanError, plan_from_args
+
+    args = argparse.Namespace(
+        model="tiny",
+        extra_models=[],
+        vad_model=None,
+        diarize_model=None,
+        sound_model=None,
+        punctuation_model=None,
+        model_strategy="first",
+        model_types=["nosuchtype=x"],
+    )
+    try:
+        plan_from_args(args)
+    except ModelPlanError as e:
+        assert "nosuchtype" in str(e), str(e)
+        print("  [PASS] an unknown model type is rejected by name")
+        return
+    raise AssertionError("an unknown model type must be rejected")
+
+
+def test_the_model_type_flag_reaches_the_command_line():
+    """The flag is on the parser, so the user can actually pass it."""
+    import whisper_subs
+
+    parser = whisper_subs.build_parser()
+    args = parser.parse_args(
+        ["tiny", "--model-type", "vad=silero", "--model-type", "asr=base"]
+    )
+    assert args.model_types == ["vad=silero", "asr=base"], args.model_types
+    print("  [PASS] the model-type flag reaches the command line")
+
+
 def test_unknown_stage_is_rejected():
     """An unknown stage names itself in the error, so the typo is visible."""
     from model_plan import ModelPlanError, build_plan
@@ -921,6 +1030,11 @@ def main():
         test_split_models_splits_on_commas_only,
         test_plan_from_args_builds_the_asr_list,
         test_plan_from_args_assigns_stage_models,
+        test_the_model_type_flag_assigns_a_model_to_a_stage,
+        test_the_model_type_flag_accepts_the_usual_separators,
+        test_a_model_type_asr_joins_the_asr_list,
+        test_an_unknown_model_type_is_rejected_by_name,
+        test_the_model_type_flag_reaches_the_command_line,
         test_unknown_stage_is_rejected,
         test_unknown_strategy_is_rejected,
         test_stage_aliases_are_accepted,

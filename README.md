@@ -511,6 +511,25 @@ whisper_subs.py --model tiny,base --model-strategy merge clip.mp4
 whisper_subs.py --model tiny --model base --model-strategy merge clip.mp4
 ```
 
+`--model-type` names the model for a model type in a single argument, so
+every model and the type it belongs to can be listed in one place. It is
+repeatable, and it is the one-argument form of the per-stage flags:
+
+```bash
+whisper_subs.py clip.mp4 \
+    --model-type asr=large-v3 \
+    --model-type vad=silero \
+    --model-type diarize=pyannote/speaker-diarization-community-1 \
+    --model-type sound=audio-tagging \
+    --model-type punctuation=punct-en-2024-08-06
+```
+
+`asr`, `vad`, `diarize`, `sound` and `punctuation` are the model types;
+`transcribe`, `voice`, `speaker`, `events` and `punct` are accepted as
+spellings. `stage=model`, `stage:model` and `stage model` all read the
+same. An `asr=` assignment joins the positional model list rather than
+replacing it, so `wsub clip.mp4 --model-type asr=base` runs two models.
+
 ## Installation
 
 ### Base (local faster-whisper)
